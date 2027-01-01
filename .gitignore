@@ -29,3 +29,5 @@ npm-debug.log*
 .idea/
 logs/
 app-session.json
+.env.backup.*
+.env.tmp.*

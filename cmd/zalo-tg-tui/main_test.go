@@ -69,3 +69,35 @@ func selectedRowsTestModel() model {
 		selection: selectionState{has: true, anchor: 0, cursor: 2},
 	}
 }
+
+func TestFrameFitsTerminal(t *testing.T) {
+	for _, w := range []int{40, 56, 80, 108, 160} {
+		for _, docs := range []bool{false, true} {
+			m := selectedRowsTestModel()
+			m.width, m.height = w, 14
+			m.state.Bridge, m.state.Telegram, m.state.Zalo = "starting", "waiting", "waiting"
+			m.state.Version = "1.0.0"
+			m.selection = selectionState{}
+			m.state.Events[0].Message = strings.Repeat("Dữ liệu 世界 ", 15)
+			m.showDocs = docs
+			m.markdownFor = map[int]string{}
+			for i := 0; i < w; i++ {
+				m.markdownFor[i] = "Scroll with j/k"
+			}
+			m.layout()
+			frame := m.View()
+			if lipgloss.Width(frame) > w || lipgloss.Height(frame) != 14 || !strings.Contains(frame, "^C stop") {
+				t.Fatalf("width %d docs %v, got %dx%d\n%s", w, docs, lipgloss.Width(frame), lipgloss.Height(frame), frame)
+			}
+			if !docs && w == 80 {
+				t.Log("\n" + frame)
+			}
+			if docs && !strings.Contains(frame, "Scroll with j/k") {
+				t.Fatal("help hidden")
+			}
+			if !docs && !strings.Contains(strings.Split(frame, "\n")[activityViewportTop()], "Dữ") {
+				t.Fatal("mouse row mismatch")
+			}
+		}
+	}
+}

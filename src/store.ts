@@ -358,8 +358,6 @@ export const msgStore = {
     // Drop sentinel "0" and empty IDs — they are realMsgId=0 placeholders,
     // nobody ever queries getTgMsgId("0") so storing them is pure waste.
     const validIds = Array.from(new Set(zaloMsgIds.filter(id => id && id !== '0')));
-    const newIdCount = validIds.reduce((count, id) => count + (_zaloToTg.has(id) ? 0 : 1), 0);
-    while (_msgKeyOrder.length + newIdCount > MSG_CACHE_MAX) _evictOne();
     for (const id of validIds) {
       const previousTgId = _zaloToTg.get(id);
       if (previousTgId === undefined) {
@@ -378,6 +376,9 @@ export const msgStore = {
       _zaloToTg.set(id, tgMsgId);
     }
     _tgToQuote.set(tgMsgId, quote);
+    // Trim after inserting. A single oversized batch cannot be made to fit
+    // by evicting from an already empty cache.
+    while (_msgKeyOrder.length > MSG_CACHE_MAX) _evictOne();
     _scheduleMsgPersist();
   },
 
@@ -1124,6 +1125,7 @@ export const mediaGroupStore = {
 // ── Zalo album buffer (Zalo→TG multi-photo) ────────────────────────────────────
 
 interface ZaloAlbumItem {
+  primaryIds: string[];
   url:    string;
   fallbackUrls: string[];
   msgIds: string[];
@@ -1153,6 +1155,7 @@ export const zaloAlbumStore = {
     fallbackUrls: readonly string[] = [],
   ): void {
     const { zaloQuote, ...bufferMeta } = meta;
+    const primaryIds = zaloQuote?.msgId ? [zaloQuote.msgId] : [];
     const uniqueFallbackUrls = Array.from(new Set(
       fallbackUrls.map(candidate => candidate.trim()).filter(candidate => candidate && candidate !== url),
     ));
@@ -1178,10 +1181,11 @@ export const zaloAlbumStore = {
       const duplicateItem = existing.items.find(item =>
         [item.url, ...item.fallbackUrls].some(candidate => incomingUrls.has(candidate)));
       if (!duplicateItem) {
-        existing.items.push({ url, fallbackUrls: uniqueFallbackUrls, msgIds: [...msgIds], zaloQuote });
+        existing.items.push({ url, primaryIds, fallbackUrls: uniqueFallbackUrls, msgIds: [...msgIds], zaloQuote });
       } else {
         console.log(`[zaloAlbumStore] Skipping duplicate URL in album buffer (key=${key}, items=${existing.items.length})`);
         duplicateItem.msgIds.push(...msgIds);
+        duplicateItem.primaryIds.push(...primaryIds);
         duplicateItem.fallbackUrls = Array.from(new Set([
           ...duplicateItem.fallbackUrls,
           url,
@@ -1193,7 +1197,7 @@ export const zaloAlbumStore = {
     } else {
       const buf: ZaloAlbumBuffer = {
         ...bufferMeta,
-        items: [{ url, fallbackUrls: uniqueFallbackUrls, msgIds: [...msgIds], zaloQuote }],
+        items: [{ url, primaryIds, fallbackUrls: uniqueFallbackUrls, msgIds: [...msgIds], zaloQuote }],
         caption,
         timer: setTimeout(() => flush(buf), FLUSH_DELAY_MS),
       };

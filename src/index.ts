@@ -1,3 +1,4 @@
+import { activeGroups } from './zalo/routing.js';
 import { getZaloApi, resetZaloApi } from './zalo/client.js';
 import { CloseReason, ThreadType } from 'zca-js';
 import { setupZaloHandler } from './zalo/handler.js';
@@ -19,18 +20,19 @@ process.on('uncaughtException', (err) => {
 });
 
 // ── Module-level ref to Telegram handler's API setter (used by reconnect) ──────
-let _setZaloApi: ((api: Awaited<ReturnType<typeof getZaloApi>>) => void) | null = null;
+let _setZaloApi: ((api: Awaited<ReturnType<typeof getZaloApi>> | null) => void) | null = null;
 let _reconnectInProgress = false;
 let _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let _activeZaloApi: Awaited<ReturnType<typeof getZaloApi>> | null = null;
-let _bridgeReadyAnnounced = false;
+let stopping = false;
 
 // ── Boot Zalo (also used when /login swaps in a fresh API) ───────────────────
 
 async function pruneLeftGroupTopics(api: Awaited<ReturnType<typeof getZaloApi>>): Promise<void> {
   try {
     const groups = await api.getAllGroups() as { gridVerMap?: Record<string, string> } | undefined;
-    const activeGroupIds = new Set(Object.keys(groups?.gridVerMap ?? {}));
+    const activeGroupIds = activeGroups(groups);
+    if (!activeGroupIds || api !== _activeZaloApi || stopping) return;
     const removed: string[] = [];
     for (const entry of store.all()) {
       if (entry.type === 1 && !activeGroupIds.has(entry.zaloId)) {
@@ -50,11 +52,23 @@ async function startZalo(
   api: Awaited<ReturnType<typeof getZaloApi>>,
   isReconnect = false,
 ): Promise<void> {
+  if (stopping || _activeZaloApi === api) return;
+  if (_reconnectTimer) clearTimeout(_reconnectTimer);
+  _reconnectTimer = null;
+  const previous = _activeZaloApi;
   _activeZaloApi = api;
+  try { previous?.listener.stop(); } catch { /* already disconnected */ }
   if (!isReconnect) void pruneLeftGroupTopics(api);
   await setupZaloHandler(api);
-  if (isReconnect) {
-    api.listener.once('connected', () => {
+  if (stopping || api !== _activeZaloApi) return;
+  api.listener.on('error', err => console.warn('[Zalo] Listener error:', err));
+  api.listener.once('connected', () => {
+    if (stopping || api !== _activeZaloApi) return;
+    terminal.status('zalo', 'listener connected', 'success');
+    terminal.status('bridge', 'forwarding active', 'success');
+    terminal.section('LIVE ACTIVITY');
+    if (isReconnect) {
+      if (previous) void tgBot.telegram.sendMessage(config.telegram.groupId, '✅ Zalo đã kết nối lại.').catch(() => undefined);
       try {
         // Recover recent gap after disconnect (messages + reactions in both DM/group).
         api.listener.requestOldMessages(ThreadType.User);
@@ -65,30 +79,21 @@ async function startZalo(
       } catch (err) {
         console.warn('[Boot] Failed to request catch-up sync:', err);
       }
-    });
-  }
-  api.listener.start();
-  terminal.status('zalo', `listener ${isReconnect ? 're' : ''}started`, 'success');
-  if (!_bridgeReadyAnnounced) {
-    _bridgeReadyAnnounced = true;
-    terminal.status('bridge', 'ready · forwarding active', 'success');
-    terminal.section('LIVE ACTIVITY');
-  }
-
+    }
+  });
   const scheduleReconnect = (delayMs: number): void => {
     if (_reconnectTimer || _reconnectInProgress) return;
     _reconnectTimer = setTimeout(() => {
       _reconnectTimer = null;
       void (async () => {
-        if (_reconnectInProgress) return;
+        if (stopping || api !== _activeZaloApi || _reconnectInProgress) return;
         _reconnectInProgress = true;
         try {
           resetZaloApi();
           const newApi = await getZaloApi();
+          if (stopping || api !== _activeZaloApi) return;
           _setZaloApi?.(newApi);
           await startZalo(newApi, true);
-          tgBot.telegram.sendMessage(config.telegram.groupId, '✅ Zalo đã kết nối lại và đang đồng bộ lại tin gần đây.').catch(() => undefined);
-          terminal.status('zalo', 'reconnected and syncing', 'success');
         } catch (err) {
           console.error('[Boot] Zalo reconnect failed:', err);
           tgBot.telegram.sendMessage(
@@ -105,7 +110,10 @@ async function startZalo(
 
   // Auto-reconnect only on closings that are safe to recover automatically.
   api.listener.once('disconnected', (code: CloseReason, reason: string) => {
-    if (code === CloseReason.ManualClosure) return;
+    if (stopping || api !== _activeZaloApi || code === CloseReason.ManualClosure) return;
+    _setZaloApi?.(null);
+    terminal.status('zalo', 'disconnected', 'error');
+    terminal.status('bridge', 'forwarding paused', 'error');
     if (code === CloseReason.DuplicateConnection) {
       console.warn(`[Boot] Zalo disconnected: duplicate connection (code=${code}, reason=${reason})`);
       tgBot.telegram.sendMessage(
@@ -131,6 +139,7 @@ async function startZalo(
     ).catch(() => undefined);
     scheduleReconnect(5_000);
   });
+  api.listener.start();
 }
 
 async function main(): Promise<void> {
@@ -152,34 +161,9 @@ async function main(): Promise<void> {
   });
   _setZaloApi = setZaloApi;
 
-  // ── Register bot commands for Telegram menu ───────────────────────────────
-  tgBot.telegram.setMyCommands([
-    { command: 'login',          description: 'Đăng nhập Zalo qua QR code' },
-    { command: 'loginweb',       description: 'Đăng nhập Zalo QR (giống /login)' },
-    { command: 'loginapp',       description: 'Đăng nhập Zalo qua PC App API' },
-    { command: 'search',         description: 'Tìm bạn bè / nhóm Zalo để tạo topic' },
-    { command: 'group_info',     description: 'Xem thông tin & thành viên nhóm Zalo hiện tại' },
-    { command: 'group_infoall',  description: 'Xem toàn bộ thành viên nhóm Zalo hiện tại' },
-    { command: 'addfriend',      description: 'Tìm & kết bạn Zalo theo số điện thoại' },
-    { command: 'addgroup',       description: 'Tạo topic cho nhóm Zalo chưa có topic' },
-    { command: 'joingroup',      description: 'Tham gia nhóm Zalo qua link' },
-    { command: 'leavegroup',     description: 'Rời nhóm Zalo & đóng topic (dùng trong topic nhóm)' },
-    { command: 'friendrequests', description: 'Xem lời mời kết bạn & lời mời nhóm' },
-    { command: 'topic',          description: 'Quản lý topic: list / info / delete' },
-    { command: 'history',        description: 'Nạp lịch sử chat nhóm vào topic (dùng trong topic nhóm)' },
-    { command: 'autoreply',      description: 'Tự trả lời DM khi offline: on / off / status' },
-    { command: 'recall',         description: 'Thu hồi tin nhắn (reply vào tin đã gửi)' },
-    { command: 'admin',          description: 'Admin panel: trạng thái, cache, tra mapping' },
-    { command: 'status',         description: 'Xem trạng thái bridge: uptime, số topic, Zalo' },
-    { command: 'restart',        description: 'Khởi động lại bridge (chỉ admin)' },
-    { command: 'setup',          description: 'Cấu hình biến env qua wizard (chỉ admin)' },
-    { command: 'update',         description: 'Kiểm tra bản cập nhật mới' },
-  ]).catch(() => undefined);
-
   // ── Graceful shutdown/restart shared by signals, commands and polling ──────
   registerShutdownHandler(async (reason, exitCode) => {
-    // Animate while listeners stop and debounced stores flush, so shutdown is
-    // both visually smooth and operationally useful rather than a fixed delay.
+    stopping = true;
     const outro = terminal.shutdown(`${reason} · exit ${exitCode}`);
     if (_reconnectTimer) {
       clearTimeout(_reconnectTimer);
@@ -197,7 +181,12 @@ async function main(): Promise<void> {
   // NOTE: tgBot.launch() runs the polling loop forever, so we must NOT await it.
   // The second argument callback fires once getMe() + deleteWebhook() succeed.
   void tgBot.launch({ allowedUpdates: ['message', 'callback_query', 'message_reaction', 'poll_answer', 'poll'] }, () => {
-    terminal.status('telegram', 'polling connected', 'success');
+    terminal.status('telegram', 'bot authenticated', 'success');
+    void tgBot.telegram.getChat(config.telegram.groupId).then(chat => {
+      if (chat.type !== 'supergroup' || !chat.is_forum) {
+        terminal.status('telegram', 'enable Topics in the bridge supergroup', 'error');
+      }
+    }).catch(() => terminal.status('telegram', 'cannot access group · check TG_GROUP_ID and membership', 'error'));
 
     syncTelegramCommands()
       .then(() => terminal.status('commands', 'menu synchronized', 'success'))
@@ -208,6 +197,7 @@ async function main(): Promise<void> {
     // If not → notifies the user to run /login.
     getZaloApi()
       .then(async (api) => {
+        if (stopping || _activeZaloApi) return;
         setZaloApi(api);   // ← inject into Telegram handler so TG→Zalo works
         await startZalo(api);
       })

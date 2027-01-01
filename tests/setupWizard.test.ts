@@ -92,3 +92,31 @@ test('wizard steps cover the interactive env variables', () => {
     'ZALO_EXCLUDE_THREADS',
   ]);
 });
+
+test('wizard removes stale duplicate overrides', () => {
+  const file = tempEnv('FLAG=0\nFLAG=0\n');
+  try {
+    writeEnvUpdates({ FLAG: '1' },file);
+    assert.equal(readFileSync(file,'utf8'),'FLAG=1\n');
+  } finally { cleanup(file); }
+});
+
+test('General setup rejects stale buttons, other topics, invalid URLs and lost admin rights', async () => {
+  const { startSetupWizard, consumeSetupTextAndAdvance, handleSetupCallback } = await import('../src/telegram/setupWizard.js');
+  const ctx = { from: { id: 123 }, answerCbQuery: async () => {} };
+  const send = async () => {};
+  const admin = async () => true;
+  const session = startSetupWizard(123, undefined, send);
+  const first = `setup:${session.nonce}:0:bool:1`;
+  await handleSetupCallback(ctx, first, admin, send);
+  assert.equal(session.idx, 1);
+  assert.equal(await handleSetupCallback(ctx, first, admin, send), false);
+  const url = 'http://127.0.0.1:8081';
+  assert.equal(await consumeSetupTextAndAdvance(123, 55, url, admin, send), false);
+  assert.equal(await consumeSetupTextAndAdvance(123, undefined, url, async () => false, send), true);
+  assert.equal(await consumeSetupTextAndAdvance(123, undefined, 'bad', admin, send), true);
+  assert.equal(session.idx, 1);
+  assert.equal(await consumeSetupTextAndAdvance(123, undefined, url, admin, send), true);
+  assert.equal(session.answers.TG_LOCAL_SERVER, url);
+  await handleSetupCallback(ctx, `setup:${session.nonce}:${session.idx}:cancel`, admin, send);
+});

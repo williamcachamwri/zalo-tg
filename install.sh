@@ -4,7 +4,7 @@ set -eu
 APP_NAME="zalo-tg"
 APP_VERSION="1.0.0"
 MIN_NODE="20.11.0"
-MIN_GO="1.24.0"
+MIN_GO="1.24.2"
 REPO_URL="${ZALO_TG_REPO:-https://github.com/williamcachamwri/zalo-tg.git}"
 RAW_INSTALL_URL="https://raw.githubusercontent.com/williamcachamwri/zalo-tg/main/install.sh"
 CALL_DIR=$(pwd)
@@ -28,9 +28,8 @@ if [ -t 1 ] && [ "${NO_COLOR:-}" = "" ]; then
   BLUE="$(printf '\033[34m')"
   MAGENTA="$(printf '\033[35m')"
   CYAN="$(printf '\033[36m')"
-  WHITE="$(printf '\033[37m')"
 else
-  RESET="" BOLD="" DIM="" RED="" GREEN="" YELLOW="" BLUE="" MAGENTA="" CYAN="" WHITE=""
+  RESET="" BOLD="" DIM="" RED="" GREEN="" YELLOW="" BLUE="" MAGENTA="" CYAN=""
 fi
 
 while [ "$#" -gt 0 ]; do
@@ -98,7 +97,7 @@ EOF
   shift
 done
 
-SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd || pwd)
+SCRIPT_DIR=$(CDPATH='' cd "$(dirname "$0")" 2>/dev/null && pwd) || SCRIPT_DIR=$(pwd)
 ROOT_DIR=$SCRIPT_DIR
 BOOTSTRAP_MODE=0
 OS_FAMILY="unknown"
@@ -120,15 +119,7 @@ paint_status() {
 }
 
 header() {
-  if [ -t 1 ]; then
-    printf '\033[2J\033[H'
-  fi
-  printf '%s\n' "${DIM}$(line "━")${RESET}"
-  printf '  %s┌─%s %s%s%s  %s● %s%s%s\n' \
-    "$DIM" "$RESET" "$BOLD" "$APP_NAME" "$RESET" "$GREEN" "$RESET" "$DIM" "v$APP_VERSION" "$RESET"
-  printf '  %s│%s %sZalo ⇄ Telegram bridge%s\n' "$DIM" "$RESET" "$CYAN" "$RESET"
-  printf '  %s└─%s %ssetup wizard%s\n' "$DIM" "$RESET" "$DIM" "$RESET"
-  printf '%s\n\n' "${DIM}$(line "━")${RESET}"
+  printf '\n  %s%s%s  %sv%s  /  setup%s\n\n' "$BOLD" "$APP_NAME" "$RESET" "$DIM" "$APP_VERSION" "$RESET"
 }
 
 section() {
@@ -266,6 +257,7 @@ quote_env_value() {
   q_value=$1
   case "$q_value" in
     *[!A-Za-z0-9_./:@%+=,-]*)
+      # shellcheck disable=SC2016
       q_escaped=$(printf '%s' "$q_value" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g')
       printf '"%s"' "$q_escaped"
       ;;
@@ -279,9 +271,11 @@ write_env_var() {
   w_file=$1
   w_key=$2
   w_value=${3:-}
-  printf '%s=' "$w_key" >> "$w_file"
-  quote_env_value "$w_value" >> "$w_file"
-  printf '\n' >> "$w_file"
+  {
+    printf '%s=' "$w_key"
+    quote_env_value "$w_value"
+    printf '\n'
+  } >> "$w_file"
 }
 
 write_env_optional() {
@@ -319,6 +313,12 @@ EOF
 EOF
   write_env_var "$out_file" ZALO_SKIP_MUTED_GROUPS "$ENV_ZALO_SKIP_MUTED_GROUPS"
   write_env_var "$out_file" ZALO_MUTE_SILENT "$ENV_ZALO_MUTE_SILENT"
+  write_env_var "$out_file" ZALO_DM_NATIVE_REACTION "${ZALO_DM_NATIVE_REACTION:-1}"
+  write_env_optional "$out_file" ZALO_EXCLUDE_THREADS "${ZALO_EXCLUDE_THREADS:-}"
+  write_env_optional "$out_file" ZALO_SYNC_GROUP_PINS "${ZALO_SYNC_GROUP_PINS:-}"
+  if [ "${ZALO_ALLOWED_OAS+x}" = x ]; then
+    write_env_var "$out_file" ZALO_ALLOWED_OAS "$ZALO_ALLOWED_OAS"
+  fi
   cat >> "$out_file" <<'EOF'
 
 # ─── Telegram Local Bot API ─────────────────────────────────────────────────
@@ -345,7 +345,6 @@ EOF
   write_env_optional "$out_file" ZALO_TG_TUI_BIN "$ENV_ZALO_TG_TUI_BIN"
   write_env_optional "$out_file" ZALO_TG_GLOW_BIN "$ENV_ZALO_TG_GLOW_BIN"
   write_env_optional "$out_file" ZALO_TG_TUI_DUMP_ON_EXIT "$ENV_ZALO_TG_TUI_DUMP_ON_EXIT"
-  write_env_optional "$out_file" ZALO_TG_NO_ANIMATION "$ENV_ZALO_TG_NO_ANIMATION"
   write_env_optional "$out_file" NO_COLOR "$ENV_NO_COLOR"
   write_env_optional "$out_file" TERM "$ENV_TERM"
   cat >> "$out_file" <<'EOF'
@@ -368,7 +367,7 @@ configure_env() {
   fi
 
   if [ -f .env ]; then
-    if ! confirm ".env exists. Reconfigure and overwrite it? A backup will be kept." "Y"; then
+    if [ "$ASSUME_YES" -eq 1 ] || ! can_prompt || ! confirm ".env exists. Reconfigure and overwrite it? A backup will be kept." "N"; then
       ok ".env exists; leaving it untouched"
       return 0
     fi
@@ -420,7 +419,6 @@ configure_env() {
   ENV_ZALO_TG_TUI_BIN=$(ask_env_value "ZALO_TG_TUI_BIN - custom sidecar path, blank = auto" "${ZALO_TG_TUI_BIN:-}" 0)
   ENV_ZALO_TG_GLOW_BIN=$(ask_env_value "ZALO_TG_GLOW_BIN - custom Glow path, blank = auto" "${ZALO_TG_GLOW_BIN:-}" 0)
   ENV_ZALO_TG_TUI_DUMP_ON_EXIT=$(ask_env_value "ZALO_TG_TUI_DUMP_ON_EXIT - 0 disables exit dump, blank = enabled" "${ZALO_TG_TUI_DUMP_ON_EXIT:-}" 0)
-  ENV_ZALO_TG_NO_ANIMATION=$(ask_env_value "ZALO_TG_NO_ANIMATION - 1 disables animations, blank = animated" "${ZALO_TG_NO_ANIMATION:-}" 0)
   ENV_NO_COLOR=$(ask_env_value "NO_COLOR - any value disables color, blank = color" "" 0)
   ENV_TERM=$(ask_env_value "TERM - usually leave blank; dumb disables dashboard" "" 0)
 
@@ -429,11 +427,13 @@ configure_env() {
     return 0
   fi
 
-  ENV_TMP=".env.tmp.$$"
+  umask 077
+  ENV_TMP=$(mktemp .env.tmp.XXXXXX)
   write_config_env "$ENV_TMP"
   if [ -f .env ]; then
     ENV_BACKUP=".env.backup.$(date +%Y%m%d%H%M%S)"
     cp .env "$ENV_BACKUP"
+    chmod 600 "$ENV_BACKUP"
     ok "backed up existing .env to $ENV_BACKUP"
   fi
   mv "$ENV_TMP" .env
@@ -689,9 +689,9 @@ printf '%s\n\n' "${GREEN}$(line "━")${RESET}"
 
 printf '  %s▸%s Edit %s.env%s with your %sTG_TOKEN%s and %sTG_GROUP_ID%s\n' \
   "$CYAN" "$RESET" "$BOLD" "$RESET" "$YELLOW" "$RESET" "$YELLOW" "$RESET"
-printf '  %s▸%s Start: %s%s npm run dev%s\n' \
+printf '  %s▸%s Start: %s%s%s npm run dev%s\n' \
   "$CYAN" "$RESET" "$DIM" "$RESET" "$BOLD" "$RESET"
-printf '  %s▸%s Rebuild TUI: %s%s npm run tui:build%s\n' \
+printf '  %s▸%s Rebuild TUI: %s%s%s npm run tui:build%s\n' \
   "$CYAN" "$RESET" "$DIM" "$RESET" "$BOLD" "$RESET"
 
 if grep -q '^LOCAL_BOT_API=1' .env 2>/dev/null; then

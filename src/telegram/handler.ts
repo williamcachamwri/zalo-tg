@@ -416,12 +416,12 @@ async function handleLoginCommand(
 export function setupTelegramHandler(
   initialApi: ZaloAPI | null,
   onZaloLogin: (api: ZaloAPI) => Promise<void>,
-): (api: ZaloAPI) => void {
+): (api: ZaloAPI | null) => void {
   /** Mutable reference so /login can swap in a new API instance. */
   let currentApi: ZaloAPI | null = initialApi;
 
   /** Exposed setter so index.ts can inject the auto-logged-in API. */
-  const setCurrentApi = (api: ZaloAPI) => { currentApi = api; };
+  const setCurrentApi = (api: ZaloAPI | null) => { currentApi = api; };
 
   tgBot.command('login', async (ctx) => {
     const isPrivate   = ctx.chat.type === 'private';
@@ -434,6 +434,7 @@ export function setupTelegramHandler(
     const threadId = isFromGroup ? ctx.message.message_thread_id : undefined;
     void handleLoginCommand(ctx.chat.id, threadId, ctx.from.id, (newApi) => {
       currentApi = newApi;
+      resetMemberCacheLoaded();
       void onZaloLogin(newApi).catch((e: unknown) => console.error('[/login] onZaloLogin error:', e));
     });
   });
@@ -1668,7 +1669,7 @@ export function setupTelegramHandler(
       const setupThreadId = callbackMessage && 'message_thread_id' in callbackMessage
         ? callbackMessage.message_thread_id
         : undefined;
-      if (setupChatId === undefined) return;
+      if (setupChatId !== config.telegram.groupId) return;
       const send = (text: string, opts?: object) => ctx.telegram.sendMessage(setupChatId, text, {
         ...(setupThreadId !== undefined ? { message_thread_id: setupThreadId } : {}),
         ...opts,
@@ -2373,15 +2374,16 @@ export function setupTelegramHandler(
       // Must originate from a topic (all bridged conversations live in topics)
       const topicId =
         'message_thread_id' in msg ? (msg.message_thread_id as number | undefined) : undefined;
-      if (!topicId) return;
 
       // Interactive setup wizard: consume free-form env values from chat input
       if ('text' in msg && typeof msg.text === 'string' && !msg.text.startsWith('/')) {
-        if (consumeSetupTextAndAdvance(ctx.from.id, msg.text, (text, opts) =>
+        if (await consumeSetupTextAndAdvance(ctx.from.id, topicId, msg.text, isTelegramGroupAdmin, (text, opts) =>
           ctx.reply(text, { message_thread_id: topicId, ...opts }))) {
           return;
         }
       }
+
+      if (!topicId) return;
 
       // Zalo not connected yet
       if (!currentApi) {
@@ -3013,7 +3015,7 @@ sentMsgStore.save(msg.message_id, { msgIds: [zaloMsgId], zaloId, threadType });
           const voiceUrl = uploaded[0]?.fileUrl;
           if (!voiceUrl) throw new Error('No fileUrl from uploadAttachment');
           console.log(`[TG→Zalo] Sending voice → ${voiceUrl}`);
-          // zca-js@2.1.2 accepts only voiceUrl and optional ttl here; passing
+          // zca-js@2.4.0 accepts only voiceUrl and optional ttl here; passing
           // Telegram's duration would be ignored by the library at runtime.
           const voiceResult = await api.sendVoice(
             { voiceUrl },

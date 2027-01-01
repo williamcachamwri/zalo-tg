@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { escapeHtml } from '../utils/format.js';
 /**
  * Interactive /setup wizard — configure bridge env vars straight from Telegram.
  *
@@ -6,8 +8,9 @@
  * back to .env and take effect after /restart.
  */
 
-import { readFileSync, writeFileSync, existsSync } from 'fs';
+import { readFileSync, existsSync } from 'fs';
 import path from 'path';
+import { writePrivateTextFileSync } from '../utils/privateFile.js';
 import { PROJECT_ROOT } from '../utils/paths.js';
 
 export interface SetupStep {
@@ -21,6 +24,7 @@ export interface SetupStep {
 
 export interface SetupSession {
   userId: number;
+  nonce: string;
   threadId?: number;
   steps: SetupStep[];
   idx: number;
@@ -105,7 +109,8 @@ export function writeEnvUpdates(updates: Record<string, string>, envPath?: strin
   const out: string[] = [];
   for (const line of lines) {
     const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/);
-    if (m && pending.has(m[1]!)) {
+    if (m && Object.hasOwn(updates, m[1]!)) {
+      if (!pending.has(m[1]!)) continue;
       out.push(formatEnvLine(m[1]!, pending.get(m[1]!)!));
       pending.delete(m[1]!);
     } else {
@@ -113,34 +118,35 @@ export function writeEnvUpdates(updates: Record<string, string>, envPath?: strin
     }
   }
   for (const [key, value] of pending) out.push(formatEnvLine(key, value));
-  writeFileSync(resolved, out.join('\n').replace(/\n+$/, '') + '\n', 'utf8');
+  writePrivateTextFileSync(resolved, out.join('\n').replace(/\n+$/, '') + '\n');
   return Object.keys(updates);
 }
 
 function stepText(session: SetupSession, step: SetupStep): string {
   const total = session.steps.length;
   const value = session.answers[step.key];
-  const suffix = value !== undefined ? `\nGiá trị mới: <b>${value}</b>` : '';
+  const suffix = value !== undefined ? `\nGiá trị mới: <b>${escapeHtml(value)}</b>` : '';
   return [
     `⚙️ <b>Cấu hình bridge</b> — bước ${Math.min(session.idx + 1, total)}/${total}`,
     '',
     `<b>${step.title}</b> — ${step.description}`,
-    `Giá trị hiện tại: <code>${step.current(process.env)}</code>${suffix}`,
+    `Giá trị hiện tại: <code>${escapeHtml(step.current(process.env))}</code>${suffix}`,
   ].join('\n');
 }
 
 function boolKeyboard(session: SetupSession) {
+  const key = `setup:${session.nonce}:${session.idx}`;
   const extra: Array<{ text: string; callback_data: string }> = [
-    { text: '⏭ Bỏ qua', callback_data: 'setup:skip' },
-    { text: '❌ Huỷ', callback_data: 'setup:cancel' },
+    { text: '⏭ Bỏ qua', callback_data: `${key}:skip` },
+    { text: '❌ Huỷ', callback_data: `${key}:cancel` },
   ];
   if (session.awaitingText) {
     return { inline_keyboard: [extra] };
   }
   return {
     inline_keyboard: [[
-      { text: '✅ Có', callback_data: 'setup:bool:1' },
-      { text: '❌ Không', callback_data: 'setup:bool:0' },
+      { text: '✅ Có', callback_data: `${key}:bool:1` },
+      { text: '❌ Không', callback_data: `${key}:bool:0` },
       ...extra,
     ]],
   };
@@ -191,7 +197,7 @@ async function finish(
 ): Promise<void> {
   const updated = writeEnvUpdates(session.answers);
   const summary = updated.length > 0
-    ? 'Các biến đã cập nhật:\n' + updated.map(k => `• <code>${k} = ${session.answers[k]}</code>`).join('\n')
+    ? 'Các biến đã cập nhật:\n' + updated.map(k => `• <code>${k} = ${escapeHtml(session.answers[k]!)}</code>`).join('\n')
     : 'Không có biến nào thay đổi.';
   await send(
     `✅ <b>Đã lưu cấu hình mới!</b>\n\n${summary}\n\n⚠️ Cần khởi động lại để áp dụng — gửi <b>/restart</b>.\nDùng Docker? Nhớ cập nhật thêm biến tương ứng trong docker-compose nếu cần.`,
@@ -206,6 +212,7 @@ export function startSetupWizard(
 ): SetupSession {
   const session: SetupSession = {
     userId,
+    nonce: randomUUID().slice(0, 12),
     threadId,
     steps: SETUP_STEPS,
     idx: 0,
@@ -228,51 +235,60 @@ export async function handleSetupCallback(
   send: (text: string, opts?: object) => Promise<unknown>,
 ): Promise<boolean> {
   const session = getSession(ctx.from.id);
-  if (!session) return false;
-
-  void (async () => {
-    if (data === 'setup:cancel') {
-      _sessions.delete(session.userId);
-      await ctx.answerCbQuery('Đã huỷ.');
-      await send('❌ Đã huỷ cấu hình.');
-      return;
-    }
-    if (!(await adminCheck(ctx.from.id))) {
-      await ctx.answerCbQuery('⛔ Chỉ admin mới có thể cấu hình.', { show_alert: true });
-      return;
-    }
-    if (data === 'setup:skip') {
-      session.awaitingText = false;
-      await ctx.answerCbQuery('Bỏ qua');
-      await advance(session, send);
-      return;
-    }
-    const boolMatch = data.match(/^setup:bool:([01])$/);
-    if (boolMatch) {
-      const step = session.steps[session.idx]!;
-      session.answers[step.key] = boolMatch[1]!;
-      session.awaitingText = false;
-      await ctx.answerCbQuery('Đã chọn');
-      await advance(session, send);
-      return;
-    }
-    await ctx.answerCbQuery();
-  })();
-
+  const prefix = `setup:${session?.nonce}:${session?.idx}:`;
+  if (!session || !data.startsWith(prefix)) {
+    await ctx.answerCbQuery('Bước này đã hết hạn.');
+    return false;
+  }
+  const action = data.slice(prefix.length);
+  if (action === 'cancel') {
+    _sessions.delete(session.userId);
+    await ctx.answerCbQuery('Đã huỷ.');
+    await send('❌ Đã huỷ cấu hình.');
+    return true;
+  }
+  if (!await adminCheck(ctx.from.id)) {
+    await ctx.answerCbQuery('⛔ Chỉ admin mới có thể cấu hình.', { show_alert: true });
+    return true;
+  }
+  const choice = action.match(/^bool:([01])$/);
+  if (getSession(ctx.from.id) !== session || prefix !== `setup:${session.nonce}:${session.idx}:` ||
+      (action !== 'skip' && (!choice || session.awaitingText))) {
+    await ctx.answerCbQuery('Bước này đã hết hạn.');
+    return true;
+  }
+  if (choice) session.answers[session.steps[session.idx]!.key] = choice[1]!;
+  await Promise.all([ctx.answerCbQuery().catch(() => undefined), advance(session, send)]);
   return true;
 }
 
-/** Consume a free-form text answer for the wizard. Returns true if consumed. */
-export function consumeSetupTextAndAdvance(
-  userId: number,
-  text: string,
+export async function consumeSetupTextAndAdvance(
+  userId: number, threadId: number | undefined, text: string,
+  adminCheck: (userId: number) => Promise<boolean>,
   send: (text: string, opts?: object) => Promise<unknown>,
-): boolean {
+): Promise<boolean> {
   const session = getSession(userId);
-  if (!session || !session.awaitingText) return false;
-  session.answers[session.steps[session.idx]!.key] = text.trim();
+  if (!session?.awaitingText || (session.threadId ?? 1) !== (threadId ?? 1)) return false;
+  const idx = session.idx;
+  if (!await adminCheck(userId)) {
+    await send('⛔ Không thể xác nhận quyền admin.');
+    return true;
+  }
+  if (getSession(userId) !== session || session.idx !== idx) return true;
+  const key = session.steps[idx]!.key;
+  const value = text.trim();
+  if (key === 'TG_LOCAL_SERVER') {
+    try {
+      const url = new URL(value);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw Error();
+    } catch {
+      await send('URL không hợp lệ. Nhập lại URL HTTP(S) của Local Bot API.');
+      return true;
+    }
+  }
+  session.answers[key] = value;
   session.awaitingText = false;
-  void advance(session, send);
+  await advance(session, send);
   return true;
 }
 

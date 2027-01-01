@@ -1,6 +1,7 @@
+import { dmFilter, pinnedMessageIds } from './routing.js';
+import { attachmentName, deliverPhotos, mediaRejected, photoCandidates } from './mediaDelivery.js';
 import { ThreadType, FriendEventType } from 'zca-js';
 import type { TelegramEmoji } from 'telegraf/types';
-import { createReadStream } from 'fs';
 import { pathToFileURL } from 'url';
 import path from 'path';
 import QRCode from 'qrcode';
@@ -13,7 +14,7 @@ import { ZALO_MSG_TYPES } from './types.js';
 import { store } from '../store.js';
 import { tgBot } from '../telegram/bot.js';
 import { config } from '../config.js';
-import { downloadToTemp, downloadToTempFromCandidates, cleanTemp, convertSpriteSheetToGif, sanitizeFileName, telegramMediaBatches, runWithConcurrency } from '../utils/media.js';
+import { downloadRemoteMedia as downloadToTemp, downloadToTempFromCandidates, cleanTemp, convertSpriteSheetToGif, runWithConcurrency } from '../utils/media.js';
 import { applyZaloMarkupHtml, formatGroupMsgHtml, formatGroupMsg, groupCaption, topicName, truncate, escapeHtml } from '../utils/format.js';
 import type { ZaloStyle } from '../utils/format.js';
 import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, reactionSummaryStore, reactionEventDedupeStore, aliasCache, friendsCache, recentlyRecalledMsgIds, recallNotifiedStore, type ZaloQuoteData } from '../store.js';
@@ -379,7 +380,7 @@ async function getOrCreateTopic(
  */
 function isTopicDeletedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return msg.includes('message thread not found') || msg.includes('TOPIC_CLOSED') || msg.includes('thread not found');
+  return msg.includes('message thread not found') || msg.includes('thread not found');
 }
 
 /**
@@ -417,7 +418,7 @@ async function sendWithTopicRecovery<T>(
   } catch (err) {
     if (!isTopicDeletedError(err)) throw err;
     console.warn(`[Zalo→TG] Topic ${currentTopicId} deleted — removing mapping and recreating for ${zaloId}`);
-    store.remove(currentTopicId);
+    if (store.getTopicByZalo(zaloId, type) === currentTopicId) store.remove(currentTopicId);
     const newTopicId = await getOrCreateTopic(zaloId, type, displayName, avatarUrl, true);
     return sendFn(newTopicId);
   }
@@ -447,9 +448,8 @@ async function _doCreateTopic(
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes('not enough rights') || msg.includes('TOPIC_') || msg.includes('rights to manage')) {
       console.error(`[Zalo→TG] Cannot create topic — bot lacks "Manage Topics" admin right. Falling back to General topic.`);
-      // Use topic ID 1 (General) as fallback so messages still get delivered
       const fallbackId = 1;
-      store.set({ topicId: fallbackId, zaloId, type, name: displayName });
+      // Never route General replies back to whichever conversation failed last.
       return fallbackId;
     }
     throw err;
@@ -510,10 +510,10 @@ function parseContent(raw: string | ZaloMediaContent | Record<string, unknown>):
 }
 
 /** Prefer zero-copy file URIs with telegram-bot-api --local. */
-function telegramMediaFile(filePath: string, forceMultipart = false): string | { source: ReturnType<typeof createReadStream> } {
+function telegramMediaFile(filePath: string, forceMultipart = false): string | { source: string } {
   return config.telegram.localServer && !forceMultipart
     ? pathToFileURL(filePath).toString()
-    : { source: createReadStream(filePath) };
+    : { source: filePath };
 }
 
 function telegramErrorCode(err: unknown): number | undefined {
@@ -591,7 +591,7 @@ async function sendAnimationWithFallback(
     forceMultipart => tg.sendDocument(
       config.telegram.groupId,
       forceMultipart
-        ? { source: createReadStream(localPath), filename: fileName }
+        ? { source: localPath, filename: fileName }
         : telegramMediaFile(localPath, false),
       options as Parameters<typeof tg.sendDocument>[2],
     ),
@@ -688,7 +688,8 @@ export function requestGroupHistory(
       }, 20_000),
     };
     _pendingHistoryRequest = req;
-    api.listener.requestOldMessages(ThreadType.Group);
+    try { api.listener.requestOldMessages(ThreadType.Group); }
+    catch (error) { finishHistoryRequest(req, error as Error); }
   });
 }
 
@@ -769,7 +770,9 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
     console.warn('[Zalo] Failed to load address-book names:', err);
   }
 
+  const allowDM = dmFilter(api, config.zalo.allowedOAs);
   const handleZaloMessage = async (msg: ZaloMessage): Promise<void> => {
+    let processingId: string | undefined;
     try {
       // Skip TG→Zalo echo (re-emitted by Zalo server) but forward
       // real self messages sent directly from the Zalo app.
@@ -813,14 +816,13 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       // multiple times. Check both the persistent store AND the in-flight set
       // (handles concurrent re-emits that arrive before any is saved to msgStore).
       const _primaryMsgId = msg.data.msgId;
-      if (_primaryMsgId) {
+      if (_primaryMsgId && _primaryMsgId !== '0') {
         if (msgStore.getTgMsgId(_primaryMsgId) !== undefined || _inFlightMsgIds.has(_primaryMsgId)) {
           console.log(`[Zalo→TG] Skip duplicate/reaction re-emit msgId=${_primaryMsgId}`);
           return;
         }
         _inFlightMsgIds.add(_primaryMsgId);
-        // Auto-remove from in-flight after 10 s (msgStore.save will be the permanent record)
-        setTimeout(() => _inFlightMsgIds.delete(_primaryMsgId), 10_000);
+        processingId = _primaryMsgId;
       }
 
       const zaloId     = msg.threadId;
@@ -836,6 +838,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         return;
       }
 
+      if (type === ThreadType.User && !await allowDM(zaloId)) return;
       if (type === ThreadType.Group && await isMutedZaloGroup(api, zaloId)) {
         console.log(`[Zalo→TG] Skip muted group ${zaloId}`);
         return;
@@ -858,25 +861,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         void maybeAutoReply(api, zaloId, type);
       }
 
-      // Parse content early so we can start media download in parallel with topic resolution
       const { text, media } = parseContent(msg.data.content);
-
-      // Determine media URL eagerly (before topic lookup) so download starts immediately
-      const _eagerMediaUrl = (() => {
-        if (msgType === ZALO_MSG_TYPES.VIDEO || msgType === ZALO_MSG_TYPES.VOICE ||
-            msgType === ZALO_MSG_TYPES.GIF   || msgType === ZALO_MSG_TYPES.FILE) return media.href;
-        // Photos are deliberately downloaded after the short album debounce.
-        // Starting one eager download per event leaks temp files when several
-        // events are merged into a single Telegram media group.
-        return undefined;
-      })();
-      const _extGuess = _eagerMediaUrl
-        ? (path.extname(_eagerMediaUrl.split('?')[0] ?? '').toLowerCase() || '.bin')
-        : '.bin';
-      // Start download immediately; we'll await it inside the type-specific branch
-      const earlyDlPromise = _eagerMediaUrl
-        ? downloadToTemp(_eagerMediaUrl, `dl_${Date.now()}${_extGuess}`)
-        : null;
 
       // Resolve display name:
       //   - Group: use group name from getGroupInfo for topic, but use the sender's
@@ -1054,171 +1039,69 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         return;
       }
 
-      // ── 2. Photo / Image ───────────────────────────────────────────────────
+      const warnMedia = async (what: string) => {
+        await sendWithTopicRecovery(zaloId, type, displayName, groupAvatarUrl,
+          target => tg.sendMessage(config.telegram.groupId,
+            `${caption}\n⚠️ Không chuyển được ${what}. Vui lòng kiểm tra trên Zalo.`,
+            { ...tgBase, message_thread_id: target, parse_mode: 'HTML' }), topicId)
+          .catch(err => console.error('[ZaloHandler] Media notice failed:', telegramErrorDescription(err)));
+      };
+
       if (msgType === ZALO_MSG_TYPES.PHOTO) {
-        // Prefer HD, but retain normal/thumb variants because individual Zalo
-        // CDN URLs can expire independently.
-        let hdUrl: string | undefined;
-        if (media.params) {
-          try {
-            const p = JSON.parse(media.params) as { hd?: string };
-            if (p.hd) hdUrl = p.hd;
-          } catch { /* ignore */ }
-        }
-        const photoUrls = Array.from(new Set(
-          [hdUrl, media.href, media.thumb]
-            .filter((candidate): candidate is string => typeof candidate === 'string' && candidate.trim().length > 0)
-            .map(candidate => candidate.trim()),
-        ));
-        const url = photoUrls[0];
-        if (!url) { console.warn('[ZaloHandler] Photo: no URL found in content:', media); return; }
-
-        // Caption attached to the photo by the sender (Zalo stores it in the `title` field)
-        const photoCaption = media.title?.trim() || undefined;
-
-        const childnumber: number = (media as { childnumber?: number }).childnumber ?? 0;
-        const albumKey = `${zaloId}:${senderUid}`;
-
-        console.log(`[ZaloHandler] Photo: msgId=${msg.data.msgId} childnumber=${childnumber} group=${type === 1} url=${url.substring(0, 80)}...`);
-
-        // If childnumber > 0 OR there's already a buffer for this key → album mode
-        // (detected via the add callback which reuses or creates the buffer)
-
+        const urls = photoCandidates(media);
+        if (!urls.length) return await warnMedia('ảnh');
         zaloAlbumStore.add(
-          albumKey,
-          url,
-          zaloMsgIds,
-          photoCaption,
+          `${type}:${zaloId}:${senderUid}:${topicId}:${tgReplyMsgId ?? 0}`, urls[0], zaloMsgIds, media.title?.trim() || undefined,
           { senderName: bridgeSenderName, topicId, tgBase, zaloQuote: zaloQuoteData },
-          async (buf) => {
-            if (buf.items.length === 1) {
-              // Single photo
-              const item = buf.items[0]!;
-              let localPath: string;
-              try {
-                localPath = await downloadToTempFromCandidates(
-                  [item.url, ...item.fallbackUrls],
-                  `photo_${Date.now()}.jpg`,
-                );
-              } catch (dlErr) {
-                console.warn('[ZaloHandler] Photo download failed after retries:', dlErr);
-                await tg.sendMessage(config.telegram.groupId,
-                  `${groupCaption(buf.senderName)}\n⚠️ <i>Không thể tải ảnh từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
-                  { ...buf.tgBase, parse_mode: 'HTML' })
-                  .catch(notifyErr => console.error('[ZaloHandler] Failed to send photo-download-failure notice:', notifyErr));
-                return;
-              }
-              try {
-                const sent = await withLocalMediaFallback(
-                  forceMultipart => tg.sendPhoto(
-                    config.telegram.groupId,
-                    telegramMediaFile(localPath, forceMultipart),
-                    {
-                      ...buf.tgBase,
-                      parse_mode: 'HTML' as const,
-                      caption: buf.caption
-                        ? `${groupCaption(buf.senderName)}\n${escapeHtml(buf.caption)}`
-                        : groupCaption(buf.senderName),
-                    },
-                  ),
-                  'Photo upload',
-                );
-                // Use buf.zaloQuote which already has the correct cliMsgId and
-                // parsed media content object (not raw JSON string).
-                msgStore.save(sent.message_id, buf.items[0]!.msgIds, buf.items[0]!.zaloQuote!);
-                console.log(`[Zalo→TG] Photo sent: topic=${buf.topicId} msgId=${sent.message_id}`);
-              } finally { await cleanTemp(localPath); }
-            } else {
-              // Multi-photo album — cap concurrent downloads to avoid exhausting
-              // the OS TCP connection pool (unbounded Promise.allSettled on large
-              // albums causes ETIMEDOUT on later connections against Zalo's CDN).
-              const localPaths: string[] = [];
-              try {
-                const dlTasks = buf.items.map(item =>
-                  () => downloadToTempFromCandidates(
-                    [item.url, ...item.fallbackUrls],
-                    `photo_${Date.now()}.jpg`,
-                  ));
-                const dlResults = await runWithConcurrency(dlTasks, 4); // max 4 simultaneous HTTPS connections
-                const downloaded = dlResults.flatMap((r, index) => {
-                  if (r.status === 'fulfilled') return [{ localPath: r.value, item: buf.items[index]! }];
-                  console.warn('[ZaloHandler] Album: skipping failed photo download:', r.reason);
-                  return [];
-                });
-                if (downloaded.length === 0) {
-                  console.warn(`[ZaloHandler] Album: all ${buf.items.length} photo download(s) failed — notifying user`);
+          async buf => {
+            const results = await runWithConcurrency(buf.items.map(item => () =>
+              downloadToTempFromCandidates([item.url, ...item.fallbackUrls], 'photo.jpg')), 4);
+            const downloaded = results.flatMap((result, i) => result.status === 'fulfilled'
+              ? [{ file: result.value, item: buf.items[i] }] : []);
+            const longCaption = buf.caption && buf.caption.length + 65 > TG_CAPTION_LIMIT;
+            const captionText = buf.caption && !longCaption ? `${caption}\n${escapeHtml(buf.caption)}` : caption;
+            const captionOpts = (include: boolean) => include
+              ? { caption: captionText, parse_mode: 'HTML' as const } : {};
+            try {
+              const failed = await deliverPhotos(downloaded, {
+                album: (batch, include) => withLocalMediaFallback(force =>
+                  tg.sendMediaGroup(config.telegram.groupId, batch.map(({ file }, i) => ({
+                    type: 'photo' as const, media: telegramMediaFile(file, force),
+                    ...captionOpts(include && i === 0),
+                  })), buf.tgBase), 'Photo album'),
+                single: ({ file }, include, document) => {
+                  const opts = { ...buf.tgBase, ...captionOpts(include) };
+                  if (document) return tg.sendDocument(config.telegram.groupId,
+                    { source: file, filename: 'photo.jpg' }, opts);
+                  return withLocalMediaFallback(force =>
+                    tg.sendPhoto(config.telegram.groupId, telegramMediaFile(file, force), opts), 'Photo');
+                },
+                save: ({ item }, sent) => msgStore.save(sent.message_id, item.msgIds, item.zaloQuote!),
+                failed: err => {
+                  if (isTopicDeletedError(err) && store.getTopicByZalo(zaloId, type) === topicId) store.remove(topicId);
+                  console.warn('[ZaloHandler] Photo upload failed:', telegramErrorDescription(err));
+                },
+              });
+              const missing = buf.items.length - downloaded.length + failed;
+              if (missing) await warnMedia(`${missing}/${buf.items.length} ảnh`);
+              if (longCaption && buf.caption) {
+                const chars = Array.from(buf.caption);
+                for (let i = 0; i < chars.length; i += 1900) {
                   await tg.sendMessage(config.telegram.groupId,
-                    `${groupCaption(buf.senderName)}\n⚠️ <i>Không thể tải ${buf.items.length} ảnh từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
-                    { ...buf.tgBase, parse_mode: 'HTML' })
-                    .catch(notifyErr => console.error('[ZaloHandler] Failed to send album-download-failure notice:', notifyErr));
-                  return;
+                    `${caption}\n${escapeHtml(chars.slice(i, i + 1900).join(''))}`,
+                    { ...buf.tgBase, parse_mode: 'HTML' });
                 }
-                localPaths.push(...downloaded.map(d => d.localPath));
-                const captionText = buf.caption
-                  ? `${groupCaption(buf.senderName)}\n${escapeHtml(buf.caption)}`
-                  : groupCaption(buf.senderName);
-                // Telegram limits media groups to 10 items — split into batches
-                const allSentMsgs: { message_id: number }[] = [];
-                const batches = telegramMediaBatches(localPaths, 10);
-                let downloadedOffset = 0;
-                for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
-                  const batch = batches[batchIndex]!;
-                  const isFirstBatch = batchIndex === 0;
-                  if (batch.length === 1) {
-                    const sent = await withLocalMediaFallback(
-                      forceMultipart => tg.sendPhoto(
-                        config.telegram.groupId,
-                        telegramMediaFile(batch[0]!, forceMultipart),
-                        {
-                          ...buf.tgBase,
-                          ...(isFirstBatch && captionText
-                            ? { caption: captionText, parse_mode: 'HTML' as const }
-                            : {}),
-                        },
-                      ),
-                      'Photo upload',
-                    );
-                    allSentMsgs.push(sent);
-                  } else {
-                    const sentMsgs = await withLocalMediaFallback(
-                      forceMultipart => {
-                        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                        const mediaItems: any[] = batch.map((lp, j) => ({
-                          type: 'photo',
-                          media: telegramMediaFile(lp, forceMultipart),
-                          ...(isFirstBatch && j === 0 && captionText ? { caption: captionText, parse_mode: 'HTML' } : {}),
-                        }));
-                        return tg.sendMediaGroup(
-                          config.telegram.groupId,
-                          mediaItems,
-                          { ...buf.tgBase, message_thread_id: buf.topicId } as Parameters<typeof tg.sendMediaGroup>[2],
-                        );
-                      },
-                      'Photo album upload',
-                    );
-                    allSentMsgs.push(...sentMsgs);
-                  }
-
-                  // Persist each successful batch immediately. If a later batch
-                  // fails, replies to the already-delivered photos still map to
-                  // the right Zalo messages.
-                  const sentBatch = allSentMsgs.slice(downloadedOffset);
-                  for (let i = 0; i < sentBatch.length && i < batch.length; i++) {
-                    const item = downloaded[downloadedOffset + i]!.item;
-                    msgStore.save(sentBatch[i]!.message_id, item.msgIds, item.zaloQuote!);
-                  }
-                  downloadedOffset += batch.length;
-                }
-                console.log(`[Zalo→TG] Photo album sent: topic=${buf.topicId} photos=${allSentMsgs.length}`);
-              } finally {
-                for (const lp of localPaths) await cleanTemp(lp);
               }
+            } finally {
+              for (const item of buf.items) {
+                for (const id of item.primaryIds) _inFlightMsgIds.delete(id);
+              }
+              await Promise.all(downloaded.map(({ file }) => cleanTemp(file)));
             }
           },
-          childnumber,
-          photoUrls.slice(1),
+          media.childnumber ?? 0, urls.slice(1),
         );
-
+        processingId = undefined; // the album flush owns this ID until delivery
         return;
       }
 
@@ -1227,9 +1110,8 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         const url = media.href || media.thumb;
         if (!url) { console.warn('[ZaloHandler] Doodle: no URL'); return; }
         const localPath = await downloadToTemp(url, `doodle_${Date.now()}.jpg`);
-        const stream = createReadStream(localPath);
         try {
-          const sent = await tg.sendPhoto(config.telegram.groupId, { source: stream }, tgOpts);
+          const sent = await tg.sendPhoto(config.telegram.groupId, { source: localPath }, tgOpts);
           saveTgMapping(sent);
         } finally { await cleanTemp(localPath); }
         return;
@@ -1245,7 +1127,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         const ext = path.extname(url.split('?')[0] ?? '').toLowerCase() || '.mp4';
         let localPath: string;
         try {
-          localPath = await (earlyDlPromise ?? downloadToTemp(url, `gif_${Date.now()}${ext}`));
+          localPath = await downloadToTemp(url, `gif_${Date.now()}${ext}`);
         } catch (dlErr) {
           console.warn('[ZaloHandler] GIF download failed after retries:', dlErr);
           await tg.sendMessage(config.telegram.groupId,
@@ -1266,58 +1148,30 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         return;
       }
 
-      // ── 4. File ────────────────────────────────────────────────────────────
-      if (msgType === ZALO_MSG_TYPES.FILE) {
-        const url = media.href;
-        // title holds the original filename (e.g. "report.pdf")
-        const fileName = media.title ?? `file_${Date.now()}`;
-        if (!url) {
-          console.warn('[ZaloHandler] File: no URL found in content:', media);
-          return;
-        }
-        let localPath: string;
+      // Zalo videos can arrive as a native video or a shared file.
+      if (msgType === ZALO_MSG_TYPES.FILE || msgType === ZALO_MSG_TYPES.VIDEO) {
+        const video = msgType === ZALO_MSG_TYPES.VIDEO;
+        const label = video ? 'video' : 'tệp';
+        if (!media.href || !/^https?:\/\//i.test(media.href)) return await warnMedia(label);
+        let file: string | undefined;
         try {
-          localPath = await (earlyDlPromise ?? downloadToTemp(url, fileName));
-        } catch (dlErr) {
-          console.warn(`[ZaloHandler] File download failed after retries: ${fileName}`, dlErr);
-          await tg.sendMessage(config.telegram.groupId,
-            `${caption}\n⚠️ <i>Không thể tải file <b>${escapeHtml(fileName)}</b> từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
-            { ...tgBase, parse_mode: 'HTML' })
-            .catch(notifyErr => console.error('[ZaloHandler] Failed to send file-download-failure notice:', notifyErr));
-          return;
-        }
-        const stream = createReadStream(localPath);
-        try {
-          const sent = await tg.sendDocument(
-            config.telegram.groupId,
-            { source: stream, filename: sanitizeFileName(fileName) },
-            tgOpts,
-          );
-          saveTgMapping(sent);
-        } finally { await cleanTemp(localPath); }
-        return;
-      }
-
-      // ── 5. Video ───────────────────────────────────────────────────────────
-      if (msgType === ZALO_MSG_TYPES.VIDEO) {
-        const url = media.href;
-        if (!url) { console.warn('[ZaloHandler] Video: no URL found in content:', media); return; }
-        let localPath: string;
-        try {
-          localPath = await (earlyDlPromise ?? downloadToTemp(url, `video_${Date.now()}.mp4`));
-        } catch (dlErr) {
-          console.warn('[ZaloHandler] Video download failed after retries:', dlErr);
-          await tg.sendMessage(config.telegram.groupId,
-            `${caption}\n⚠️ <i>Không thể tải video từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
-            { ...tgBase, parse_mode: 'HTML' })
-            .catch(notifyErr => console.error('[ZaloHandler] Failed to send video-download-failure notice:', notifyErr));
-          return;
-        }
-        const stream = createReadStream(localPath);
-        try {
-          const sent = await tg.sendVideo(config.telegram.groupId, { source: stream }, tgOpts);
-          saveTgMapping(sent);
-        } finally { await cleanTemp(localPath); }
+          file = await downloadToTemp(media.href, video ? 'video.mp4' : 'attachment');
+          const filename = await attachmentName(media, file, video);
+          const input = { source: file, filename };
+          if (video) {
+            try {
+              const sent = await tg.sendVideo(config.telegram.groupId, input, { ...tgOpts, supports_streaming: true });
+              saveTgMapping(sent);
+              return;
+            } catch (err) {
+              if (!mediaRejected(err)) throw err;
+            }
+          }
+          saveTgMapping(await tg.sendDocument(config.telegram.groupId, input, tgOpts));
+        } catch (err) {
+          console.warn('[ZaloHandler] Attachment failed:', telegramErrorDescription(err));
+          await warnMedia(label);
+        } finally { if (file) await cleanTemp(file); }
         return;
       }
 
@@ -1328,7 +1182,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         const ext = path.extname(url.split('?')[0] ?? '').toLowerCase() || '.m4a';
         let localPath: string;
         try {
-          localPath = await (earlyDlPromise ?? downloadToTemp(url, `voice_${Date.now()}${ext}`));
+          localPath = await downloadToTemp(url, `voice_${Date.now()}${ext}`);
         } catch (dlErr) {
           console.warn('[ZaloHandler] Voice download failed after retries:', dlErr);
           await tg.sendMessage(config.telegram.groupId,
@@ -1337,9 +1191,8 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
             .catch(notifyErr => console.error('[ZaloHandler] Failed to send voice-download-failure notice:', notifyErr));
           return;
         }
-        const stream = createReadStream(localPath);
         try {
-          const sent = await tg.sendVoice(config.telegram.groupId, { source: stream }, tgOpts);
+          const sent = await tg.sendVoice(config.telegram.groupId, { source: localPath }, tgOpts);
           saveTgMapping(sent);
         } finally { await cleanTemp(localPath); }
         return;
@@ -1448,7 +1301,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
                   forceMultipart => tg.sendDocument(
                     config.telegram.groupId,
                     forceMultipart
-                      ? { source: createReadStream(localPath), filename: `zalo_sticker_${stickerId}${ext}` }
+                      ? { source: localPath, filename: `zalo_sticker_${stickerId}${ext}` }
                       : telegramMediaFile(localPath, false),
                     tgOpts as Parameters<typeof tg.sendDocument>[2],
                   ),
@@ -1781,19 +1634,20 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
 
           if (qrUrl) {
             // Send QR code image + caption
+            let localPath: string | undefined;
             try {
-              const localPath = await downloadToTemp(qrUrl, `qr_${Date.now()}.jpg`);
-              const stream = createReadStream(localPath);
+              localPath = await downloadToTemp(qrUrl, `qr_${Date.now()}.jpg`);
               const sent = await tg.sendPhoto(
                 config.telegram.groupId,
-                { source: stream },
+                { source: localPath },
                 { ...tgBase, caption: fullText, parse_mode: 'HTML' },
               );
               saveTgMapping(sent);
-              await cleanTemp(localPath);
             } catch {
               const sent = await tg.sendMessage(config.telegram.groupId, fullText, { ...tgBase, parse_mode: 'HTML' });
               saveTgMapping(sent);
+            } finally {
+              if (localPath) await cleanTemp(localPath);
             }
           } else {
             const sent = await tg.sendMessage(config.telegram.groupId, fullText, { ...tgBase, parse_mode: 'HTML' });
@@ -1838,18 +1692,20 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         // Telegram photo captions stop at 1024 characters; longer reminders go out as text.
         const imgUrl = ecardCaption.replace(/<[^>]+>/g, '').length <= TG_CAPTION_LIMIT ? media.href : undefined;
         if (imgUrl) {
+          let localPath: string | undefined;
           try {
-            const localPath = await downloadToTemp(imgUrl, `ecard_${Date.now()}.png`);
+            localPath = await downloadToTemp(imgUrl, `ecard_${Date.now()}.png`);
             const sent = await tg.sendPhoto(
               config.telegram.groupId,
-              { source: createReadStream(localPath) },
+              { source: localPath },
               { ...tgBase, caption: ecardCaption, parse_mode: 'HTML' },
             );
             saveTgMapping(sent);
-            await cleanTemp(localPath);
           } catch {
             const sent = await tg.sendMessage(config.telegram.groupId, ecardCaption, { ...tgBase, parse_mode: 'HTML' });
             saveTgMapping(sent);
+          } finally {
+            if (localPath) await cleanTemp(localPath);
           }
         } else {
           const sent = await tg.sendMessage(config.telegram.groupId, ecardCaption, { ...tgBase, parse_mode: 'HTML' });
@@ -1972,6 +1828,8 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       } else {
         console.error('[ZaloHandler] Error:', err);
       }
+    } finally {
+      if (processingId) _inFlightMsgIds.delete(processingId);
     }
   };
   _activeMessageHandler = handleZaloMessage;
@@ -1980,9 +1838,10 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
   // Catch-up stream from zca-js after reconnect.
   // Replays recent messages through the same main handler to refill bridges.
   api.listener.on('old_messages', (messages: ZaloMessage[], oldType: ThreadType) => {
-    if (!Array.isArray(messages) || messages.length === 0) return;
+    if (!Array.isArray(messages)) return;
     const req = _pendingHistoryRequest;
     if (req && req.api === api && oldType === ThreadType.Group) {
+      if (!messages.length) return finishHistoryRequest(req);
       req.pages += 1;
       for (const msg of messages) {
         if (String(msg.threadId) !== req.groupId) continue;
@@ -1997,8 +1856,9 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         const oldest = [...messages]
           .sort((a, b) => Number(a?.data?.ts ?? 0) - Number(b?.data?.ts ?? 0))[0];
         const lastMsgId = oldest?.data?.msgId ? String(oldest.data.msgId) : null;
-        if (lastMsgId) api.listener.requestOldMessages(ThreadType.Group, lastMsgId);
-        else finishHistoryRequest(req);
+        if (!lastMsgId) return finishHistoryRequest(req);
+        try { api.listener.requestOldMessages(ThreadType.Group, lastMsgId); }
+        catch (error) { finishHistoryRequest(req, error as Error); }
       }
       return;
     }
@@ -2019,14 +1879,14 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       // Personal chat: globalMsgId=0, realMsgId="0", but content.cliMsgId is the cliMsgId
       // of the recalled message (which we also store in _zaloToTg via zaloMsgIds).
       const rawMsgId =
-        (data?.content?.globalMsgId && data.content.globalMsgId !== 0)
+        (data?.content?.globalMsgId && String(data.content.globalMsgId) !== '0')
           ? String(data.content.globalMsgId)
           : (data?.content?.cliMsgId && String(data.content.cliMsgId) !== '0')
             ? String(data.content.cliMsgId)
             : '';
       const zaloMsgId = rawMsgId;
       if (!zaloMsgId) {
-        console.log(`[ZaloHandler] Undo: could not resolve msgId, raw undo data:`, JSON.stringify(data));
+        console.log('[ZaloHandler] Undo: could not resolve msgId');
         return;
       }
 
@@ -2049,7 +1909,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       if (topicId === undefined) return;
 
       // Skip threads explicitly excluded via ZALO_EXCLUDE_THREADS (issue #61)
-      if (config.zalo.excludeThreads[`${type}:${String(zaloId)}`]) {
+      if (config.zalo.excludeThreads[`${type}:${String(zaloId)}`] || (type === 0 && !await allowDM(String(zaloId)))) {
         console.log(`[ZaloHandler] Undo: skip excluded thread ${zaloId}`);
         return;
       }
@@ -2202,7 +2062,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       if (topicId === undefined) return;
 
       // Skip threads explicitly excluded via ZALO_EXCLUDE_THREADS (issue #61)
-      if (config.zalo.excludeThreads[`${type}:${zaloId}`]) {
+      if (config.zalo.excludeThreads[`${type}:${zaloId}`] || (type === 0 && !await allowDM(zaloId))) {
         console.log(`[ZaloHandler] Reaction: skip excluded thread ${zaloId}`);
         return;
       }
@@ -2305,7 +2165,20 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       const type    = event?.type as string | undefined;
       const data    = event?.data;
       const groupId = String(event?.threadId ?? data?.groupId ?? '');
-      if (!groupId) return;
+      if (!groupId || config.zalo.excludeThreads[`1:${groupId}`]) return;
+      if (type === 'new_pin_topic' || type === 'unpin_topic') {
+        if (!config.zalo.syncGroupPins || !store.getTopicByZalo(groupId, 1) || await isMutedZaloGroup(api, groupId)) return;
+        for (const id of pinnedMessageIds(data.topic)) {
+          const mapped = msgStore.getTgMsgId(id);
+          if (!mapped) continue;
+          const quote = msgStore.getQuote(mapped);
+          if (quote?.threadType !== 1 || quote.zaloId !== groupId) continue;
+          if (type === 'new_pin_topic') await tg.pinChatMessage(config.telegram.groupId, mapped, { disable_notification: true });
+          else await tg.unpinChatMessage(config.telegram.groupId, mapped);
+          break;
+        }
+        return;
+      }
 
       // ── Join request: someone wants to join the group ─────────────────────
       if (type === 'join_request') {
@@ -2551,6 +2424,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       if (!zaloId) return;
 
       const type = (typing?.type === ThreadType.Group || typing?.data?.gid) ? 1 : 0;
+      if (config.zalo.excludeThreads[`${type}:${zaloId}`] || (type === 0 && !await allowDM(zaloId))) return;
       const topicId = store.getTopicByZalo(zaloId, type as 0 | 1);
       if (topicId === undefined) return; // only surface typing for known conversations
 
@@ -2593,6 +2467,9 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         }
         if (tgMsgId === undefined || seenMarkedTgMsgIds.has(tgMsgId)) continue;
 
+        const quote = msgStore.getQuote(tgMsgId);
+        if (quote && (config.zalo.excludeThreads[`${quote.threadType}:${quote.zaloId}`] ||
+          (quote.threadType === 0 && !await allowDM(quote.zaloId)))) continue;
         // Bound the dedupe set so it can't grow without limit.
         if (seenMarkedTgMsgIds.size >= SEEN_DEDUPE_MAX) {
           seenMarkedTgMsgIds.clear();

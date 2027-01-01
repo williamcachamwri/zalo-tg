@@ -54,6 +54,10 @@ async function runWithTransientRetry(fn: () => Promise<unknown>): Promise<unknow
   let attempt = 0;
   while (true) {
     try {
+      // Concurrent 429 responses can extend the pause while this call sleeps.
+      while (_pauseUntil > Date.now()) {
+        await new Promise(r => setTimeout(r, _pauseUntil - Date.now()));
+      }
       return await fn();
     } catch (err) {
       // 429 is handled by the outer re-queue logic, not here
@@ -70,10 +74,6 @@ async function runWithTransientRetry(fn: () => Promise<unknown>): Promise<unknow
 
 async function runOne(item: QueueItem): Promise<void> {
   try {
-    // Honour the global pause window before firing
-    const wait = _pauseUntil - Date.now();
-    if (wait > 0) await new Promise(r => setTimeout(r, wait));
-
     const result = await runWithTransientRetry(item.fn);
     item.resolve(result);
   } catch (err) {

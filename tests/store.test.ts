@@ -273,3 +273,11 @@ test('debounced msgStore persistence writes a gzip payload', async () => {
   assert.equal(data[0], 0x1f);
   assert.equal(data[1], 0x8b);
 });
+
+test('oversized mapping batches retain only the most recent cache entries', () => {
+  const ids = Array.from({length: 10_001}, (_,i) => 'batch-' + i);
+  msgStore.save(9901, ids, quote(ids[0]));
+  assert.equal(msgStore.getTgMsgId(ids[0]), undefined);
+  assert.equal(msgStore.getTgMsgId(ids.at(-1)!), 9901);
+  assert.equal(msgStore.stats().keyOrderLen, 10_000);
+});

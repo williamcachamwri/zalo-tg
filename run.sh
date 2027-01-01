@@ -1,7 +1,7 @@
 #!/bin/bash
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$PROJECT_DIR"
+cd "$PROJECT_DIR" || exit 1
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   GREEN='\033[38;5;84m'; YELLOW='\033[38;5;220m'; RESET='\033[0m'
@@ -31,22 +31,19 @@ while true; do
     warn "update requested (code 42)"
     
     warn "updating · git pull origin main"
-    git pull --autostash origin main
-    if [ $? -ne 0 ]; then
+    if ! git pull --autostash origin main; then
       warn "git pull failed · update aborted"
       exit 1
     fi
 
     warn "updating · installing dependencies"
-    npm install --production=false
-    if [ $? -ne 0 ]; then
+    if ! npm install --production=false; then
       warn "npm install failed · update aborted"
       exit 1
     fi
 
     warn "updating · building application"
-    npm run build
-    if [ $? -ne 0 ]; then
+    if ! npm run build; then
       warn "build failed · update aborted"
       exit 1
     fi
@@ -56,5 +53,5 @@ while true; do
   fi
 
   warn "bridge exited with code $EXIT_CODE · stopping"
-  break
+  exit "$EXIT_CODE"
 done

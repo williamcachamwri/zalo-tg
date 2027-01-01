@@ -90,6 +90,9 @@ export const config = {
     // Threads to never mirror, as "type:id" pairs (type 0=DM, 1=group).
     // Bare ids are treated as groups. Messages from these threads are ignored.
     excludeThreads: excludeThreads(),
+    syncGroupPins: envFlag('ZALO_SYNC_GROUP_PINS'),
+    allowedOAs: process.env.ZALO_ALLOWED_OAS === undefined ? undefined
+      : new Set(process.env.ZALO_ALLOWED_OAS.split(',').map(id => id.trim()).filter(Boolean)),
   },
   dataDir: resolvePath(process.env.DATA_DIR, 'data'),
 } as const;
