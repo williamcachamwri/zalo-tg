@@ -8,15 +8,14 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/bubbles/key"
-	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 )
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(readNext(m.scanner), tick(), m.spinner.Tick, animTick())
+	return tea.Batch(readNext(m.scanner), tick())
 }
 
 func readNext(scanner *bufio.Scanner) tea.Cmd {
@@ -37,10 +36,6 @@ func readNext(scanner *bufio.Scanner) tea.Cmd {
 
 func tick() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
-}
-
-func animTick() tea.Cmd {
-	return tea.Tick(time.Second/animFPS, func(t time.Time) tea.Msg { return animTickMsg{} })
 }
 
 func emit(msg tea.Msg) tea.Cmd {
@@ -84,9 +79,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.frozenView = ""
 			m.layout()
 			if m.mouse {
-				return m, tea.Batch(emit(tea.EnableMouseCellMotion()), tick(), animTick(), m.spinner.Tick)
+				return m, tea.Batch(emit(tea.EnableMouseCellMotion()))
 			}
-			return m, tea.Batch(tick(), animTick(), m.spinner.Tick)
+			return m, nil
 		case key.Matches(msg, m.keys.Docs):
 			if m.selectMode {
 				return m, nil
@@ -183,12 +178,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(m.state.Events) == 0 {
 			m.state.Events = prevEvents
 		}
-		if env.Event != nil {
-			m.eventCount++
-		}
-		if env.State.Phase != "" {
-			m.phase = env.State.Phase
-		}
 		if !m.selectMode {
 			m.layout()
 			if wasLive {
@@ -209,39 +198,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case tickMsg:
-		if m.selectMode {
-			return m, nil
+		if time.Now().After(m.toastUntil) {
+			m.toast = ""
 		}
 		return m, tick()
-
-	case animTickMsg:
-		if m.selectMode {
-			return m, nil
-		}
-		m.frame++
-		if m.toast != "" {
-			m.toastFrame++
-			if m.toastFrame >= m.toastTotal {
-				m.toast = ""
-				m.toastFrame = 0
-			}
-			m.layout()
-		}
-		if len(m.state.Events) == 0 || m.quitting {
-			m.layout()
-		}
-		return m, animTick()
-
-	case spinner.TickMsg:
-		if m.selectMode {
-			return m, nil
-		}
-		var cmd tea.Cmd
-		m.spinner, cmd = m.spinner.Update(msg)
-		if len(m.state.Events) == 0 {
-			m.layout()
-		}
-		return m, cmd
 
 	case clearFlashMsg:
 		m.flash = ""
@@ -262,7 +222,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) updateFocusedViewport(msg tea.Msg, cmds *[]tea.Cmd) {
-	if m.showDocs && m.focus == paneDocs {
+	if m.showDocs && (m.focus == paneDocs || m.width-4 < 104) {
 		var cmd tea.Cmd
 		m.docs, cmd = m.docs.Update(msg)
 		*cmds = append(*cmds, cmd)
@@ -274,7 +234,7 @@ func (m *model) updateFocusedViewport(msg tea.Msg, cmds *[]tea.Cmd) {
 }
 
 func (m *model) handleActivitySelection(msg tea.MouseMsg) (bool, tea.Cmd) {
-	if !m.mouse || m.showDocs && min(150, max(56, m.width-2)) < 104 {
+	if !m.mouse || m.showDocs && m.width-4 < 104 {
 		return false, nil
 	}
 
@@ -382,8 +342,7 @@ func (m *model) copySelection() tea.Cmd {
 	m.clipboard = ansi.SetSystemClipboard(text)
 	lines := strings.Count(text, "\n") + 1
 	m.toast = fmt.Sprintf("copied %d line%s", lines, plural(lines))
-	m.toastFrame = 0
-	m.toastTotal = 30
+	m.toastUntil = time.Now().Add(2500 * time.Millisecond)
 	m.layout()
 	return tea.Batch(
 		copyToSystemClipboard(text),
@@ -413,7 +372,7 @@ func copyToSystemClipboard(text string) tea.Cmd {
 }
 
 func (m *model) focusedViewport() *viewport.Model {
-	if m.showDocs && m.focus == paneDocs {
+	if m.showDocs && (m.focus == paneDocs || m.width-4 < 104) {
 		return &m.docs
 	}
 	return &m.activity
@@ -427,24 +386,20 @@ func (m *model) layout() {
 		m.height = 30
 	}
 
-	contentWidth := min(150, max(56, m.width-2))
+	contentWidth := max(36, m.width-4)
 	footerHeight := 1
+	m.help.Width = contentWidth
 	if m.help.ShowAll {
-		footerHeight = 3
+		footerHeight = strings.Count(m.help.View(m.keys), "\n") + 1
 	}
-	topHeight := 1
-	statusHeight := 1
-	panelFrameHeight := 3
-	paneHeight := max(3, m.height-topHeight-statusHeight-footerHeight-panelFrameHeight-1)
-
-	docsWidth := 0
+	paneHeight := max(1, m.height-activityViewportTop()-1-footerHeight)
+	docsWidth := contentWidth
 	mainWidth := contentWidth
 	if m.showDocs && contentWidth >= 104 {
-		docsWidth = clamp(contentWidth/3, 34, 52)
-		mainWidth = contentWidth - docsWidth - 2
+		docsWidth = clamp(contentWidth/3, 36, 60)
+		mainWidth = contentWidth - docsWidth - 3
 	}
-
-	m.activity.Width = max(24, mainWidth-4)
+	m.activity.Width = mainWidth
 	m.activity.Height = paneHeight
 	m.rows = m.buildActivityRows(m.activity.Width)
 	m.activity.SetContent(renderActivityRows(m.rows))
@@ -456,8 +411,8 @@ func (m *model) layout() {
 		m.selection.cursor = clamp(m.selection.cursor, 0, len(m.rows)-1)
 	}
 
-	if docsWidth > 0 {
-		m.docs.Width = max(24, docsWidth-4)
+	if m.showDocs {
+		m.docs.Width = docsWidth
 		m.docs.Height = paneHeight
 		m.docs.SetContent(m.markdownContent(m.docs.Width))
 		if m.docs.PastBottom() {
@@ -465,5 +420,4 @@ func (m *model) layout() {
 		}
 	}
 
-	m.help.Width = contentWidth
 }

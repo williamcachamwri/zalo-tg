@@ -1,5 +1,33 @@
 # Báo cáo rà soát zalo-tg
 
+## Đợt rà soát ngày 01/01/2027
+
+Mốc so sánh là `efeafc8` trên nhánh `main`. Hai issue mở đã đọc là [#76](https://github.com/williamcachamwri/zalo-tg/issues/76) và [#75](https://github.com/williamcachamwri/zalo-tg/issues/75). Đã đối chiếu kiểu dữ liệu và sự kiện với [zca-js 2.4.0](https://github.com/RFS-ADRENO/zca-js/releases/tag/v2.4.0) và mã nguồn upstream ở `7d514b9`.
+
+### Các phát hiện và thay đổi
+
+| Phạm vi | Bằng chứng và cách xử lý |
+|---|---|
+| Video | URL CDN có thể thiếu đuôi. Tên tệp ở nhánh video được đặt rõ khi upload. Nhánh share.file xét thêm metadata và 12 byte đầu khi tên không rõ. Kiểm thử multipart cục bộ xác nhận Telegraf ghi đuôi MP4. Chưa có payload thật của người báo lỗi để kết luận nguyên nhân duy nhất. |
+| Ảnh và album | Ảnh chụp của #75 có lỗi PHOTO_INVALID_DIMENSIONS. Khi Telegram từ chối định dạng hoặc kích thước, bridge thử từng ảnh rồi gửi dạng tệp nếu cần. Giữ mapping theo phần tử gửi thành công và thông báo số ảnh thiếu. |
+| Luồng dữ liệu | Bắt lỗi giữa chừng bằng pipeline, dọn tệp tạm và mở lại nguồn upload khi retry. Tách đường dẫn file của Telegram Local Bot API khỏi URL media Zalo. |
+| Routing | Bỏ lưu mapping tự động vào General khi thiếu quyền tạo topic. Bỏ qua danh sách nhóm rỗng hoặc sai cấu trúc khi dọn mapping. Sửa xử lý ID thu hồi bằng chuỗi 0 và giới hạn cache khi một lần lưu vượt 10.000 khóa. |
+| Lệnh và kết nối | Xác minh bước và phiên của nút setup, quyền admin và topic trả lời. Xử lý yêu cầu lịch sử thất bại ngay. Dừng listener cũ khi đổi phiên và cập nhật trạng thái theo sự kiện kết nối. Tránh chạy cập nhật hai lần. |
+| Terminal | Dùng thanh trạng thái, nhật ký và gợi ý phím tắt. Bỏ vòng lặp animation liên tục. Thử Go và ANSI trong pseudo-terminal với dữ liệu mẫu, kiểm tra kích thước 40–160 cột bằng Go test. |
+| Cài đặt | Tránh ghi đè .env mặc định, bảo vệ bản sao lưu, loại tài liệu xác thực khỏi Docker build context. Bỏ adm-zip không dùng và cập nhật lockfile. |
+
+### Kiểm chứng
+
+- `npm run check` qua 106/106 test trên Node 20.20.2, 22.24.0 và 24.11.0. Hai phiên bản đầu dùng bản cài npm ci tách biệt.
+- `npm run tui:build`, `go test -race ./...` (3 test), `go vet ./...`, `shellcheck *.sh`, `git diff --check` đều qua. Glow v1.5.1 có cảnh báo deprecated khi build.
+- `npm audit` và `npm audit --omit=dev` báo 0 lỗ hổng tại thời điểm kiểm tra. Đây là kết quả đối chiếu dependency với cơ sở dữ liệu của npm.
+- Chưa chạy Docker vì thiếu Compose và daemon không kết nối được. Chưa xác nhận end-to-end bằng ảnh, video gốc, tài khoản OA hoặc thao tác ghim trong nhóm thật. Test handler dùng Telegram giả lập và HTTP cục bộ. Khả năng gửi thông báo vẫn phụ thuộc vào quyền và kết nối Telegram.
+- `ZALO_SYNC_GROUP_PINS` mặc định tắt. Khi bật, chỉ ghim hoặc bỏ ghim tin đã ánh xạ đúng nhóm. `ZALO_ALLOWED_OAS` chỉ lọc các DM thư viện thực sự phát ra. Khi đặt biến này, DM chưa xác định được loại tài khoản cũng bị chặn. Tin nhắn được chuyển vào nhóm có thể chứa thông tin riêng tư. Không bật hai tuỳ chọn trên phiên thật trong đợt kiểm tra.
+
+---
+
+## Báo cáo lịch sử tháng 06/2026
+
 Ngày rà soát: 24/06/2026  
 Phạm vi: toàn bộ source TypeScript, test hiện có, cấu hình runtime, persistence, Docker/Compose, dependency tree và contract của `zca-js@2.1.2` đã cài trong lockfile.
 

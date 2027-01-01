@@ -109,6 +109,8 @@ Copy [.env.example](.env.example) để có template đầy đủ. Bảng config
 | `ZALO_SKIP_MUTED_GROUPS` | `0` | app | `1` bỏ qua hoàn toàn tin từ nhóm Zalo đã mute. |
 | `ZALO_MUTE_SILENT` | `1` | app | `1` mirror thread Zalo đã mute thành tin Telegram silent; `0` luôn notify. |
 | `ZALO_DM_NATIVE_REACTION` | `1` | app | `1` hiển thị cảm xúc Zalo ở DM dạng native reaction trên tin nhắn; `0` luôn dùng reply tổng hợp `❤️ Tên` như nhóm. |
+| `ZALO_SYNC_GROUP_PINS` | 0 | app | Bật bằng 1 để đồng bộ ghim và bỏ ghim tin đã ánh xạ trong nhóm. Bot cần quyền ghim. |
+| `ZALO_ALLOWED_OAS` | chưa đặt | app | Lọc DM do zca-js nhận được theo ID OA, cách nhau bằng dấu phẩy. Để trống chặn mọi OA. Khi bật, DM chưa xác định được loại tài khoản cũng bị giữ lại. |
 | `ZALO_EXCLUDE_THREADS` | trống | app | Danh sách thread không mirror, phân tách bằng dấu phẩy: `type:id` (type `0`=DM, `1`=nhóm); id trần được coi là nhóm. Tin nhắn, cảm xúc, thu hồi từ thread bị loại sẽ bị bỏ qua hoàn toàn. |
 | `LOCAL_BOT_API` | `0` | app | `1` gửi request Telegram Bot API qua `TG_LOCAL_SERVER`; `0` dùng official `api.telegram.org`. |
 | `TG_LOCAL_SERVER` | `http://127.0.0.1:8081` | app / Compose override | Endpoint Local Bot API. Chỉ bắt buộc khi `LOCAL_BOT_API=1`; Compose override thành `http://telegram-bot-api:8081`. |
@@ -119,11 +121,10 @@ Copy [.env.example](.env.example) để có template đầy đủ. Bảng config
 | `ZALO_TG_RUNNER` | unset | app / Compose | Chỉ set `1` khi có supervisor ngoài restart process theo exit code update/restart. Không set `0`; để unset. |
 | `NODE_ENV` | Docker set `production` | Docker / Node | Runtime mode; thường để Docker quản lý. |
 | `ZALO_TG_TUI` | bật | app | `0` tắt live TUI/dashboard và in log thường. |
-| `ZALO_TG_TUI_ENGINE` | tự động | app | `ansi` ép dùng dashboard ANSI TypeScript cũ thay vì sidecar Go. |
+| `ZALO_TG_TUI_ENGINE` | tự động | app | `ansi` ép dùng dashboard ANSI TypeScript thay vì sidecar Go. |
 | `ZALO_TG_TUI_MOUSE` | bật | app | Dùng `0`, `false`, `off`, `no` hoặc `native` để giữ native mouse selection của terminal. |
 | `ZALO_TG_TUI_BIN` | auto-detect `bin/zalo-tg-tui` | app | Path tuỳ chỉnh tới binary Go TUI sidecar. |
 | `ZALO_TG_TUI_DUMP_ON_EXIT` | bật | app | `0` tắt dump các dòng activity cuối khi sidecar thoát sớm. |
-| `ZALO_TG_NO_ANIMATION` | unset | app | `1` tắt animation startup/shutdown trong terminal. |
 | `NO_COLOR` | unset | app / convention terminal | Có giá trị bất kỳ thì tắt màu dashboard. |
 | `TERM` | terminal tự set | app / convention terminal | `TERM=dumb` tắt dashboard interactive. Thường không cần set tay. |
 | `ZALO_TG_INSTALL_DIR` | `~/zalo-tg` | chỉ installer | Thư mục checkout khi chạy `curl | sh`; export trước khi chạy `install.sh`. |
@@ -328,9 +329,9 @@ Pipeline media được viết phòng thủ vì Zalo và Telegram expose file th
 Dashboard live hiện hỗ trợ Charmbracelet:
 
 - nếu có `bin/zalo-tg-tui` và stdout là terminal interactive, Node bridge tự start sidecar Go;
-- sidecar dùng Bubble Tea cho event loop, keymap và mouse; Bubbles cho viewport, help, spinner và scroll progress; Lip Gloss làm layout/style; Charmbracelet `x/ansi` để copy clipboard qua OSC52; và Glow bundled để render Markdown help, fallback sang Glamour;
-- nếu thiếu binary, terminal không interactive, hoặc set `ZALO_TG_TUI=0`, bridge fallback về dashboard/log ANSI cũ;
-- set `ZALO_TG_TUI_ENGINE=ansi` để ép dùng dashboard TypeScript cũ dù binary Go tồn tại;
+- sidecar dùng Bubble Tea cho event loop, keymap và mouse; Bubbles cho nhật ký và trợ giúp có thể cuộn; Lip Gloss làm layout/style; Charmbracelet `x/ansi` để copy clipboard qua OSC52; và Glow bundled để render Markdown help, fallback sang Glamour;
+- nếu thiếu binary, terminal không interactive, hoặc set `ZALO_TG_TUI=0`, bridge fallback về dashboard/log ANSI;
+- set `ZALO_TG_TUI_ENGINE=ansi` để ép dùng dashboard TypeScript dù binary Go tồn tại;
 - mặc định mouse mode hỗ trợ cả wheel scroll lẫn app-level row selection/copy trong activity pane theo kiểu OpenCode;
 - set `ZALO_TG_TUI_MOUSE=0` để giữ native mouse selection/scrolling của terminal, giống cách OpenCode có `mouse: false`. Keyboard scroll trong TUI vẫn hoạt động;
 - set `ZALO_TG_TUI_BIN=/absolute/path/to/zalo-tg-tui` nếu muốn dùng sidecar ở path riêng.

@@ -1,3 +1,4 @@
+import { pipeline } from 'node:stream/promises';
 import axios from 'axios';
 import { createWriteStream, mkdirSync, copyFileSync } from 'fs';
 import { readFile, stat, unlink, writeFile } from 'fs/promises';
@@ -6,7 +7,7 @@ import { fileURLToPath } from 'url';
 import { gunzipSync } from 'zlib';
 import path from 'path';
 import { imageSizeFromFile } from 'image-size/fromFile';
-import { createSharedTempPath, getSharedTempDir } from './sharedTemp.js';
+import { createSharedTempPath, getSharedTempDir, prepareSharedTempFile } from './sharedTemp.js';
 
 // Local Bot API reads outgoing files from a shared host/container path.
 // Use a permission-safe resolver instead of the historical fixed /tmp/zalo-tg
@@ -26,6 +27,12 @@ export function sanitizeFileName(fileName: string, fallback = `download_${Date.n
     .trim()
     .slice(0, 180);
   return cleaned || fallback;
+}
+
+/** Only Telegram local API paths may use the file URL copy branch. */
+export async function downloadRemoteMedia(url: string, fileName?: string, retries = 3): Promise<string> {
+  if (!/^https?:\/\//i.test(url)) throw new Error('Expected HTTP(S) media URL');
+  return downloadToTemp(url, fileName, retries);
 }
 
 /** Download a remote URL to a temp file. Returns the local file path.
@@ -108,12 +115,7 @@ export async function downloadToTemp(url: string, fileName?: string, retries = 3
         family: 4,
       });
 
-      await new Promise<void>((resolve, reject) => {
-        const writer = createWriteStream(filePath);
-        resp.data.pipe(writer);
-        writer.on('finish', resolve);
-        writer.on('error', reject);
-      });
+      await pipeline(resp.data, createWriteStream(filePath));
 
       const { size } = await stat(filePath);
       if (size === 0) {
@@ -122,6 +124,7 @@ export async function downloadToTemp(url: string, fileName?: string, retries = 3
         continue;
       }
 
+      prepareSharedTempFile(filePath);
       return filePath;
     } catch (err) {
       await unlink(filePath).catch(() => undefined);

@@ -5,8 +5,6 @@ import (
 	"time"
 
 	"github.com/charmbracelet/bubbles/help"
-	"github.com/charmbracelet/bubbles/progress"
-	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/viewport"
 )
 
@@ -39,7 +37,6 @@ type envelopeMsg envelope
 type eofMsg struct{}
 type readErrMsg struct{ err error }
 type tickMsg time.Time
-type animTickMsg struct{}
 type clearFlashMsg struct{}
 type clearClipboardMsg struct{}
 type clipboardWriteMsg struct{ method string }
@@ -51,20 +48,15 @@ const (
 	paneDocs     pane = "docs"
 )
 
-const animFPS = 12
-
 type model struct {
 	scanner *bufio.Scanner
 	state   serviceState
 	width   int
 	height  int
-	frame   int
 
 	activity viewport.Model
 	docs     viewport.Model
 	help     help.Model
-	spinner  spinner.Model
-	progress progress.Model
 	keys     keyMap
 
 	focus       pane
@@ -80,12 +72,8 @@ type model struct {
 	rows        []activityRow
 	markdownFor map[int]string
 
-	eventCount   int
-	phase        string
-
 	toast      string
-	toastFrame int
-	toastTotal int
+	toastUntil time.Time
 }
 
 type activityRow struct {

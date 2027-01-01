@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"github.com/charmbracelet/x/ansi"
 	"strings"
 	"time"
 
@@ -35,75 +36,6 @@ func commandBar(width int, items ...string) string {
 	return line
 }
 
-func horizontalRule(width int, left, center, right string) string {
-	remaining := width - lipgloss.Width(left) - lipgloss.Width(center) - lipgloss.Width(right)
-	if remaining < 2 {
-		return truncate(left+" "+center+" "+right, width)
-	}
-	leftGap := remaining / 2
-	rightGap := remaining - leftGap
-	return left + strings.Repeat(" ", leftGap) + center + strings.Repeat(" ", rightGap) + right
-}
-
-func renderBox(style lipgloss.Style, outerWidth int, content string) string {
-	innerWidth := max(1, outerWidth-style.GetHorizontalFrameSize())
-	return style.Width(innerWidth).Render(content)
-}
-
-func renderBoxHeight(style lipgloss.Style, outerWidth, outerHeight int, content string) string {
-	innerWidth := max(1, outerWidth-style.GetHorizontalFrameSize())
-	innerHeight := max(1, outerHeight-style.GetVerticalFrameSize())
-	return style.Width(innerWidth).Height(innerHeight).Render(content)
-}
-
-func spinnerView(online bool, spinView string, frame int) string {
-	if online {
-		breath := breathing(frame, 48)
-		c := interpolateColor(string(ui.palette.green), string(ui.palette.cyan), breath*0.5)
-		return lipgloss.NewStyle().Foreground(lipgloss.Color(c)).Render("●")
-	}
-	return lipgloss.NewStyle().Foreground(statusColor("starting")).Render(spinView)
-}
-
-func statusLabel(value string) string {
-	switch strings.ToLower(value) {
-	case "online":
-		return "up"
-	case "error":
-		return "error"
-	case "stopping":
-		return "stopping"
-	default:
-		return "connecting"
-	}
-}
-
-func compactServiceName(name string) string {
-	switch strings.ToLower(name) {
-	case "bridge":
-		return "br"
-	case "telegram":
-		return "tg"
-	case "zalo":
-		return "za"
-	default:
-		return name
-	}
-}
-
-func compactStatusLabel(value string) string {
-	switch strings.ToLower(value) {
-	case "online":
-		return "up"
-	case "error":
-		return "err"
-	case "stopping":
-		return "stop"
-	default:
-		return "sync"
-	}
-}
-
 func statusColor(value string) lipgloss.Color {
 	switch strings.ToLower(value) {
 	case "online":
@@ -117,51 +49,18 @@ func statusColor(value string) lipgloss.Color {
 	}
 }
 
-func toneGlyph(tone string) (string, lipgloss.Color) {
-	switch tone {
-	case "success":
-		return "●", ui.palette.green
-	case "info":
-		return "◆", ui.palette.cyan
-	case "warn":
-		return "▲", ui.palette.yellow
-	case "error":
-		return "×", ui.palette.red
-	default:
-		return "·", ui.palette.muted
-	}
-}
-
 func toneLevel(tone string) (string, lipgloss.Color) {
 	switch tone {
 	case "success":
 		return "ok", ui.palette.green
 	case "info":
-		return "info", ui.palette.blue
+		return "info", ui.palette.muted
 	case "warn":
 		return "warn", ui.palette.yellow
 	case "error":
 		return "error", ui.palette.red
 	default:
 		return "debug", ui.palette.muted
-	}
-}
-
-func labelColor(label string) lipgloss.Color {
-	lower := strings.ToLower(label)
-	switch {
-	case strings.Contains(lower, "zalo"):
-		return ui.palette.magenta
-	case strings.Contains(lower, "telegram"), strings.Contains(lower, "tg"):
-		return ui.palette.cyan
-	case strings.Contains(lower, "bridge"):
-		return ui.palette.green
-	case strings.Contains(lower, "cache"), strings.Contains(lower, "topic"):
-		return ui.palette.orange
-	case strings.Contains(lower, "system"), strings.Contains(lower, "runtime"):
-		return ui.palette.blue
-	default:
-		return ui.palette.ink
 	}
 }
 
@@ -187,22 +86,10 @@ func truncate(value string, width int) string {
 	if lipgloss.Width(value) <= width {
 		return value
 	}
-	runes := []rune(value)
-	for len(runes) > 0 && lipgloss.Width(string(runes)+"…") > width {
-		runes = runes[:len(runes)-1]
-	}
-	return string(runes) + "…"
+	return ansi.Truncate(value, width, "…")
 }
 
 func padRight(value string, width int) string {
-	current := lipgloss.Width(value)
-	if current >= width {
-		return value
-	}
-	return value + strings.Repeat(" ", width-current)
-}
-
-func fillLine(value string, width int) string {
 	current := lipgloss.Width(value)
 	if current >= width {
 		return value
@@ -215,31 +102,6 @@ func plural(count int) string {
 		return ""
 	}
 	return "s"
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func circularDistance(a, b, size int) int {
-	if size <= 0 {
-		return 0
-	}
-	distance := a - b
-	if distance < 0 {
-		distance = -distance
-	}
-	return min(distance, size-distance)
 }
 
 func clamp(value, low, high int) int {

@@ -98,14 +98,14 @@ export function startUpdateChecker(bot: Telegraf): void {
       // 3. build
       execSync('npm run build', { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 120_000 });
 
-      const isRunner = !!process.env.ZALO_TG_RUNNER;
+      const isRunner = process.env.ZALO_TG_RUNNER === '1';
       if (isRunner) {
         await ctx.editMessageText(
           '✅ <b>Cập nhật thành công!</b>\nĐang khởi động lại...',
           { parse_mode: 'HTML' },
         ).catch(() => undefined);
-        console.log('[Updater] Update complete — restarting via exit code 42');
-        setTimeout(() => { void requestShutdown('Update installed', 42); }, 500);
+        console.log('[Updater] Update complete — restarting via exit code 43');
+        setTimeout(() => { void requestShutdown('Update installed', 43); }, 500);
       } else {
         await ctx.editMessageText(
           '✅ <b>Cập nhật thành công!</b>\nChạy <code>./run.sh</code> thay vì <code>npm start</code> để tự động restart.\nHoặc khởi động lại thủ công.',

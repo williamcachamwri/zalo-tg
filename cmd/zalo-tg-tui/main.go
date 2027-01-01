@@ -9,11 +9,8 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/bubbles/help"
-	"github.com/charmbracelet/bubbles/progress"
-	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 func main() {
@@ -43,17 +40,6 @@ func main() {
 	docs.MouseWheelEnabled = true
 	docs.MouseWheelDelta = 2
 
-	spin := spinner.New(
-		spinner.WithSpinner(spinner.MiniDot),
-		spinner.WithStyle(lipgloss.NewStyle().Foreground(ui.palette.cyan)),
-	)
-	bar := progress.New(
-		progress.WithoutPercentage(),
-		progress.WithSolidFill(string(ui.palette.cyan)),
-		progress.WithFillCharacters('━', '─'),
-		progress.WithWidth(12),
-	)
-
 	m := model{
 		scanner: scanner,
 		state: serviceState{
@@ -66,13 +52,10 @@ func main() {
 		activity:    activity,
 		docs:        docs,
 		help:        h,
-		spinner:     spin,
-		progress:    bar,
 		keys:        keys,
-		focus:         paneActivity,
-		mouse:         mouseCaptureEnabled(),
-		markdownFor:   map[int]string{},
-		eventCount:    0,
+		focus:       paneActivity,
+		mouse:       mouseCaptureEnabled(),
+		markdownFor: map[int]string{},
 	}
 
 	options := []tea.ProgramOption{

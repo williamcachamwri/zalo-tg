@@ -1,3 +1,5 @@
+import stringWidth from 'string-width';
+import { stripVTControlCharacters } from 'node:util';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -16,14 +18,10 @@ const PROJECT_ROOT = path.resolve(__dirname, '../..');
 const ansi = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
-  dim: '\x1b[2m',
-  cyan: '\x1b[38;5;44m',
-  blue: '\x1b[38;5;75m',
-  magenta: '\x1b[38;5;213m',
-  green: '\x1b[38;5;84m',
-  yellow: '\x1b[38;5;220m',
-  red: '\x1b[38;5;203m',
-  white: '\x1b[38;5;255m',
+  cyan: '\x1b[38;5;37m',
+  green: '\x1b[38;5;35m',
+  yellow: '\x1b[38;5;172m',
+  red: '\x1b[38;5;167m',
   gray: '\x1b[38;5;245m',
   dark: '\x1b[38;5;238m',
   clear: '\x1b[2J\x1b[H',
@@ -96,7 +94,7 @@ let consoleThemeInstalled = false;
 let dashboardActive = false;
 let renderQueued = false;
 let dashboardTimer: ReturnType<typeof setInterval> | null = null;
-let loadingActive = false;
+
 let inputActive = false;
 let scrollOffset = 0;
 let lastActivityHeight = 5;
@@ -108,32 +106,6 @@ let charmTuiActive = false;
 function paint(text: string, color: string, bold = false): string {
   if (!interactive) return text;
   return `${bold ? ansi.bold : ''}${color}${text}${ansi.reset}`;
-}
-
-function rgb(red: number, green: number, blue: number): string {
-  return `\x1b[38;2;${Math.round(red)};${Math.round(green)};${Math.round(blue)}m`;
-}
-
-function gradient(text: string, phase = 0): string {
-  if (!interactive) return text;
-  const stops = [
-    [255, 79, 190],
-    [166, 91, 255],
-    [52, 211, 255],
-  ] as const;
-  return Array.from(text).map((character, index, chars) => {
-    const wave = ((index / Math.max(1, chars.length - 1)) + phase) % 1;
-    const scaled = wave * (stops.length - 1);
-    const stop = Math.min(stops.length - 2, Math.floor(scaled));
-    const mix = scaled - stop;
-    const from = stops[stop]!;
-    const to = stops[stop + 1]!;
-    return `${rgb(
-      from[0] + (to[0] - from[0]) * mix,
-      from[1] + (to[1] - from[1]) * mix,
-      from[2] + (to[2] - from[2]) * mix,
-    )}${character}`;
-  }).join('') + ansi.reset;
 }
 
 function clock(): string {
@@ -243,19 +215,22 @@ function startCharmTui(): boolean {
       child.kill();
       return false;
     }
+    eventStream.on('error', () => { charmTuiActive = false; });
     charmTuiProcess = child;
     charmTuiStream = eventStream;
     charmTuiActive = true;
-    child.once('exit', () => {
+    const fallback = () => {
+      if (charmTuiProcess !== child) return;
       charmTuiActive = false;
       charmTuiStream = null;
       charmTuiProcess = null;
-    });
-    child.once('error', () => {
-      charmTuiActive = false;
-      charmTuiStream = null;
-      charmTuiProcess = null;
-    });
+      if (state.bridge === 'stopping') return;
+      setupInteractiveInput();
+      dashboardTimer = setInterval(scheduleRender, 1000);
+      renderDashboard();
+    };
+    child.once('exit', fallback);
+    child.once('error', fallback);
     sendCharmTui({ type: 'snapshot', state: tuiState() });
     return true;
   } catch {
@@ -266,160 +241,21 @@ function startCharmTui(): boolean {
   }
 }
 
-function fit(text: string, width: number): string {
-  if (text.length <= width) return text.padEnd(width);
-  if (width <= 1) return text.slice(0, width);
-  return `${text.slice(0, width - 1)}…`;
-}
+const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
-function divide(total: number, count: number): number[] {
-  const base = Math.floor(total / count);
-  const remainder = total % count;
-  return Array.from({ length: count }, (_, i) => base + (i < remainder ? 1 : 0));
-}
-
-function labelColor(label: string): string {
-  const value = label.toLowerCase();
-  if (value.includes('zalo')) return ansi.magenta;
-  if (value.includes('telegram') || value.includes('tg')) return ansi.cyan;
-  if (value.includes('bridge')) return ansi.green;
-  if (value.includes('system') || value.includes('runtime')) return ansi.blue;
-  if (value.includes('cache') || value.includes('topic')) return ansi.yellow;
-  return ansi.white;
-}
-
-function serviceValue(value: 'starting' | 'online' | 'stopping' | 'waiting' | 'error'): { text: string; color: string } {
-  if (value === 'online') return { text: '●  CONNECTED', color: ansi.green };
-  if (value === 'error') return { text: '×  ERROR', color: ansi.red };
-  if (value === 'stopping') return { text: '◌  STOPPING', color: ansi.yellow };
-  return { text: '◌  CONNECTING', color: ansi.cyan };
+export function fitLine(value: string, width: number): string {
+  if (width < 1) return '';
+  if (stringWidth(value) <= width) return value;
+  let used = 0;
+  for (const { index, segment } of segmenter.segment(value)) {
+    used += stringWidth(segment);
+    if (used >= width) return value.slice(0, index) + '…';
+  }
+  return value;
 }
 
 function wait(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function centered(text: string, width: number): string {
-  return `${' '.repeat(Math.max(0, Math.floor((width - text.length) / 2)))}${text}`;
-}
-
-async function playLoadingAnimation(): Promise<void> {
-  if (!dashboardActive || process.env.ZALO_TG_NO_ANIMATION === '1') return;
-  if ((process.stdout.columns ?? 0) < 56 || (process.stdout.rows ?? 0) < 16) return;
-  loadingActive = true;
-  const frameCount = 36;
-  for (let frame = 0; frame <= frameCount; frame++) {
-    const columns = process.stdout.columns ?? 100;
-    const rows = process.stdout.rows ?? 30;
-    const progress = frame / frameCount;
-    const eased = 1 - Math.pow(1 - progress, 3);
-    const boxWidth = Math.max(42, Math.min(72, columns - 6));
-    const inner = boxWidth - 2;
-    const barWidth = Math.max(20, Math.min(46, inner - 12));
-    const filled = Math.min(barWidth, Math.round(barWidth * eased));
-    const bar = `${'━'.repeat(Math.max(0, filled - 1))}${filled > 0 ? '╸' : ''}${'─'.repeat(barWidth - filled)}`;
-    const trackWidth = Math.max(13, Math.min(31, inner - 16));
-    const head = Math.min(trackWidth - 1, Math.floor(progress * trackWidth));
-    const track = Array.from({ length: trackWidth }, (_, index) => {
-      const distance = Math.abs(index - head);
-      if (distance === 0) return '◆';
-      if (distance === 1) return '●';
-      if (distance === 2) return '•';
-      return '·';
-    }).join('');
-    const percent = `${String(Math.round(progress * 100)).padStart(3)}%`;
-    const logo = 'Z A L O   ⇄   T E L E G R A M';
-    const centerStyled = (plain: string, styled: string): string => {
-      const left = Math.max(0, Math.floor((inner - plain.length) / 2));
-      const right = Math.max(0, inner - plain.length - left);
-      return `${' '.repeat(left)}${styled}${' '.repeat(right)}`;
-    };
-    const content: string[] = [
-      gradient(`╭${'─'.repeat(inner)}╮`, frame / 90),
-      `${gradient('│', frame / 90)}${' '.repeat(inner)}${gradient('│', frame / 90 + 0.2)}`,
-      `${gradient('│', frame / 90)}${centerStyled(logo, gradient(logo, frame / 55))}${gradient('│', frame / 90 + 0.2)}`,
-      `${gradient('│', frame / 90)}${centerStyled(track, gradient(track, frame / 45))}${gradient('│', frame / 90 + 0.2)}`,
-      `${gradient('│', frame / 90)}${' '.repeat(inner)}${gradient('│', frame / 90 + 0.2)}`,
-      gradient(`╰${'─'.repeat(inner)}╯`, frame / 90 + 0.1),
-      '',
-      centered(`${bar}  ${percent}`, columns),
-      centered(frame === frameCount ? 'BRIDGE READY' : 'INITIALIZING REALTIME BRIDGE', columns),
-    ];
-    const top = '\n'.repeat(Math.max(0, Math.floor((rows - content.length) / 2)));
-    const left = ' '.repeat(Math.max(0, Math.floor((columns - boxWidth) / 2)));
-    const rendered = content.map((line, index) => {
-      if (index >= 7) return index === 7 ? gradient(line, frame / 80) : paint(line, frame === frameCount ? ansi.green : ansi.gray, index === 8);
-      return line ? `${left}${line}` : '';
-    }).join('\n');
-    process.stdout.write(`${ansi.hideCursor}${ansi.clear}${top}${rendered}`);
-    await wait(frame === frameCount ? 110 : 26);
-  }
-  loadingActive = false;
-}
-
-async function playShutdownAnimation(reason: string): Promise<void> {
-  if (!dashboardActive) {
-    await wait(150);
-    return;
-  }
-  selectionMode = false;
-  loadingActive = true;
-  process.stdout.write(ansi.mouseOff);
-  const frameCount = 52;
-  for (let frame = 0; frame <= frameCount; frame++) {
-    const columns = process.stdout.columns ?? 100;
-    const rows = process.stdout.rows ?? 30;
-    if (columns < 50 || rows < 14) {
-      process.stdout.write(`${ansi.clear}${centered('Closing bridge safely…', columns)}`);
-      await wait(600);
-      return;
-    }
-    const progress = frame / frameCount;
-    const ease = progress * progress * (3 - 2 * progress);
-    const boxWidth = Math.min(78, columns - 6);
-    const inner = boxWidth - 2;
-    const trackWidth = Math.max(25, Math.min(47, inner - 12));
-    const center = Math.floor(trackWidth / 2);
-    const distance = Math.max(0, Math.round(center * (1 - ease)));
-    const leftHead = center - distance;
-    const rightHead = center + distance;
-    const particleChars = Array.from({ length: trackWidth }, (_, index) => {
-      if (index === leftHead || index === rightHead) return distance === 0 ? '◇' : '◆';
-      if (index > leftHead && index < rightHead) return (index + frame) % 3 === 0 ? '━' : '─';
-      const flicker = (index * 7 + frame * 3) % 19;
-      return flicker === 0 ? '✦' : flicker < 4 ? '·' : ' ';
-    }).join('');
-    const logo = progress < 0.88 ? 'Z A L O   ⇄   T E L E G R A M' : '◇';
-    const status = progress < 0.32
-      ? 'DRAINING MESSAGE PIPELINE'
-      : progress < 0.68
-        ? 'FLUSHING BRIDGE STATE'
-        : progress < 0.96
-          ? 'CLOSING CONNECTIONS'
-          : 'BRIDGE OFFLINE · STATE SAFE';
-    const centerStyled = (plain: string, styled: string): string => {
-      const left = Math.max(0, Math.floor((inner - plain.length) / 2));
-      const right = Math.max(0, inner - plain.length - left);
-      return `${' '.repeat(left)}${styled}${' '.repeat(right)}`;
-    };
-    const reasonText = fit(reason, Math.max(12, inner - 8)).trimEnd();
-    const content = [
-      gradient(`╭${'─'.repeat(inner)}╮`, 0.55 + frame / 100),
-      `${gradient('│', frame / 80)}${' '.repeat(inner)}${gradient('│', 0.7 + frame / 80)}`,
-      `${gradient('│', frame / 80)}${centerStyled(logo, gradient(logo, 0.4 + frame / 45))}${gradient('│', 0.7 + frame / 80)}`,
-      `${gradient('│', frame / 80)}${centerStyled(particleChars, gradient(particleChars, 0.6 + frame / 35))}${gradient('│', 0.7 + frame / 80)}`,
-      `${gradient('│', frame / 80)}${centerStyled(status, paint(status, progress > 0.95 ? ansi.green : ansi.white, true))}${gradient('│', 0.7 + frame / 80)}`,
-      `${gradient('│', frame / 80)}${centerStyled(reasonText, paint(reasonText, ansi.gray))}${gradient('│', 0.7 + frame / 80)}`,
-      `${gradient('│', frame / 80)}${' '.repeat(inner)}${gradient('│', 0.7 + frame / 80)}`,
-      gradient(`╰${'─'.repeat(inner)}╯`, 0.65 + frame / 100),
-    ];
-    const top = '\n'.repeat(Math.max(0, Math.floor((rows - content.length) / 2)));
-    const left = ' '.repeat(Math.max(0, Math.floor((columns - boxWidth) / 2)));
-    process.stdout.write(`${ansi.hideCursor}${ansi.clear}${top}${content.map(line => `${left}${line}`).join('\n')}`);
-    await wait(frame === frameCount ? 260 : 24);
-  }
-  // Keep loadingActive set until process exit so late shutdown logs cannot
-  // overwrite the final outro frame.
 }
 
 function maxScrollOffset(): number {
@@ -509,128 +345,48 @@ function cleanupInteractiveInput(): void {
 }
 
 function renderDashboard(force = false): void {
-  if (!dashboardActive || !canUseDashboard() || loadingActive || (selectionMode && !force)) return;
-
-  const terminalWidth = process.stdout.columns ?? 100;
-  const terminalHeight = process.stdout.rows ?? 30;
-  if (terminalWidth < 56 || terminalHeight < 16) {
-    const message = 'Resize terminal to at least 56 × 16';
-    const title = gradient('◆  ZALO  ⇄  TELEGRAM');
-    const top = '\n'.repeat(Math.max(0, Math.floor(terminalHeight / 2) - 2));
-    process.stdout.write(`${ansi.hideCursor}${ansi.clear}${top}${centered(title, terminalWidth)}\n${centered(message, terminalWidth)}`);
+  if (!dashboardActive || charmTuiActive || !canUseDashboard() || (selectionMode && !force)) return;
+  const width = (process.stdout.columns || 100) - 4;
+  const height = process.stdout.rows || 30;
+  if (width < 36 || height < 8) {
+    process.stdout.write(ansi.clear + fitLine('zalo-tg   resize to 40 × 8', width));
     return;
   }
-  const width = Math.min(136, terminalWidth - 2);
-  const inner = width - 2;
-  const indent = ' '.repeat(Math.max(0, Math.floor((terminalWidth - width) / 2)));
-  const wideLayout = width >= 100;
-  const bridge = serviceValue(state.bridge);
-  const telegram = serviceValue(state.telegram);
-  const zalo = serviceValue(state.zalo);
-  const right = width >= 76 ? `v${state.version}  ·  ${clock()}` : `v${state.version}`;
-  const brand = '◆  ZALO  ⇄  TELEGRAM';
-  const brandGap = ' '.repeat(Math.max(1, inner - brand.length - right.length - 6));
-  // Pin the closing border to an absolute terminal column. Unicode glyphs can
-  // have font-dependent display widths, so string.length padding alone is not
-  // reliable in Terminal.app/iTerm.
-  const rightColumn = width + indent.length;
-  const closeHeaderRow = (content: string): string => `${indent}${paint('│', ansi.dark)}${content}\x1b[${rightColumn}G${paint('│', ansi.dark)}`;
-
-  const lines: string[] = [];
-  const headerRow = (text: string, color: string, bold = false): string => {
-    const content = `  ${text}`;
-    return closeHeaderRow(paint(fit(content, inner - 2), color, bold));
-  };
-  lines.push(`${indent}${paint(`╭${'─'.repeat(inner)}╮`, ansi.dark)}`);
-  lines.push(closeHeaderRow(`  ${paint('◆', ansi.magenta, true)}  ${paint('ZALO', ansi.magenta, true)}  ${paint('⇄', ansi.gray)}  ${paint('TELEGRAM', ansi.cyan, true)}${brandGap}${paint(right, ansi.gray)}  `));
-  if (width >= 72) lines.push(headerRow('REALTIME FORUM BRIDGE  ·  Native media  ·  Reactions  ·  Topics', ansi.gray));
-
-  if (wideLayout) {
-    const cardWidths = divide(width - 5, 4);
-    lines.push(`${indent}${paint('├', ansi.dark)}${cardWidths.map(w => paint('─'.repeat(w), ansi.dark)).join(paint('┬', ansi.dark))}${paint('┤', ansi.dark)}`);
-    const cardRow = (values: Array<{ text: string; color: string; bold?: boolean }>): string => {
-      const cells = values.map((value, i) => paint(fit(`  ${value.text}`, cardWidths[i]!), value.color, value.bold));
-      return `${indent}${paint('│', ansi.dark)}${cells.join(paint('│', ansi.dark))}${paint('│', ansi.dark)}`;
-    };
-    lines.push(cardRow([
-      { text: 'BRIDGE', color: ansi.gray, bold: true },
-      { text: 'TELEGRAM', color: ansi.gray, bold: true },
-      { text: 'ZALO', color: ansi.gray, bold: true },
-      { text: 'WORKSPACE', color: ansi.gray, bold: true },
-    ]));
-    lines.push(cardRow([
-      { text: bridge.text, color: bridge.color, bold: true },
-      { text: telegram.text, color: telegram.color, bold: true },
-      { text: zalo.text, color: zalo.color, bold: true },
-      { text: `${state.topics} topics  ·  ${state.users} users`, color: ansi.white },
-    ]));
-    lines.push(`${indent}${paint('╰', ansi.dark)}${cardWidths.map(w => paint('─'.repeat(w), ansi.dark)).join(paint('┴', ansi.dark))}${paint('╯', ansi.dark)}`);
-  } else {
-    const cardWidths = divide(width - 3, 2);
-    const compactCardRow = (values: Array<{ title: string; value: string; color: string }>): string => {
-      const cells = values.map((value, i) => {
-        const title = `${value.title.padEnd(10)} `;
-        const room = Math.max(1, cardWidths[i]! - title.length - 2);
-        return `${paint(`  ${title}`, ansi.gray, true)}${paint(fit(value.value, room), value.color, true)}`;
-      });
-      return `${indent}${paint('│', ansi.dark)}${cells.join(paint('│', ansi.dark))}${paint('│', ansi.dark)}`;
-    };
-    lines.push(`${indent}${paint('├', ansi.dark)}${paint('─'.repeat(cardWidths[0]!), ansi.dark)}${paint('┬', ansi.dark)}${paint('─'.repeat(cardWidths[1]!), ansi.dark)}${paint('┤', ansi.dark)}`);
-    lines.push(compactCardRow([
-      { title: 'BRIDGE', value: bridge.text, color: bridge.color },
-      { title: 'TELEGRAM', value: telegram.text, color: telegram.color },
-    ]));
-    lines.push(compactCardRow([
-      { title: 'ZALO', value: zalo.text, color: zalo.color },
-      { title: 'DATA', value: `${state.topics} topics · ${state.users} users`, color: ansi.white },
-    ]));
-    lines.push(`${indent}${paint('╰', ansi.dark)}${paint('─'.repeat(cardWidths[0]!), ansi.dark)}${paint('┴', ansi.dark)}${paint('─'.repeat(cardWidths[1]!), ansi.dark)}${paint('╯', ansi.dark)}`);
-  }
-
-  lines.push('');
-  const activityHeight = Math.max(3, terminalHeight - lines.length - 5);
-  lastActivityHeight = activityHeight;
+  const muted = (s: string) => paint(s, ansi.gray);
+  const align = (a: string, b: string) => a + ' '.repeat(Math.max(1, width - a.length - b.length)) + muted(b);
+  const service = (name: string, status: string) => name + paint(status,
+    status === 'online' ? ansi.green : status === 'error' ? ansi.red : ansi.cyan);
+  const summary = width < 56 ? uptime() : `${state.topics} topics   ${state.users} users   ${uptime()}`;
+  const rule = paint('─'.repeat(width), ansi.dark);
+  lastActivityHeight = height - 6;
   scrollOffset = Math.min(scrollOffset, maxScrollOffset());
-  const historyLabel = scrollOffset > 0 ? `  HISTORY −${scrollOffset}` : '  LIVE';
-  const activityTitle = `${state.phase}${historyLabel}`;
-  const activityRule = '─'.repeat(Math.max(0, width - activityTitle.length - 5));
-  lines.push(`${indent}${paint('╭─ ', ansi.dark)}${paint(state.phase, ansi.blue, true)}${paint(historyLabel, scrollOffset > 0 ? ansi.yellow : ansi.green, true)}${paint(` ${activityRule}╮`, ansi.dark)}`);
-  const visibleEnd = Math.max(0, state.events.length - scrollOffset);
-  const visibleStart = Math.max(0, visibleEnd - activityHeight);
-  const visibleEvents = state.events.slice(visibleStart, visibleEnd);
-  const emptyRows = activityHeight - visibleEvents.length;
-
-  for (let i = 0; i < emptyRows; i++) {
-    const placeholder = i === emptyRows - 1 && visibleEvents.length === 0 ? 'Waiting for bridge activity…' : '';
-    lines.push(`${indent}${paint('│', ansi.dark)} ${paint(fit(placeholder, inner - 2), ansi.dark)} ${paint('│', ansi.dark)}`);
+  const end = state.events.length - scrollOffset;
+  const events = state.events.slice(Math.max(0, end - lastActivityHeight), end);
+  const lines = [
+    align(`zalo-tg  v${state.version}`, summary),
+    [service(width < 50 ? '' : 'Bridge ', state.bridge),
+      service(width < 50 ? 'TG ' : 'Telegram ', state.telegram), service('Zalo ', state.zalo)].join('   '),
+    rule,
+    align('Activity', selectionMode ? 'paused   s resume' : scrollOffset ? `+${scrollOffset}   G live` : 'live'),
+  ];
+  for (const event of events) {
+    const labelWidth = width < 48 ? 7 : 11;
+    const label = fitLine(event.label.toLowerCase(), labelWidth);
+    const level = event.tone === 'success' ? 'ok' : event.tone === 'muted' ? 'debug' : event.tone;
+    const color = toneStyle[event.tone].color;
+    const detail = fitLine(event.message, width - 12 - labelWidth - (width >= 62 ? 7 : 0));
+    lines.push(muted(event.time) + '  ' + (width >= 62 ? paint(level.padEnd(7), color) : '') +
+      paint(label, ansi.cyan) + ' '.repeat(labelWidth - stringWidth(label) + 2) +
+      (['warn', 'error'].includes(event.tone) ? paint(detail, color) : detail));
   }
-
-  for (const event of visibleEvents) {
-    const style = toneStyle[event.tone];
-    const prefix = `${event.time}  ${style.symbol}  ${event.label.padEnd(11)} `;
-    const detailWidth = Math.max(8, inner - prefix.length - 2);
-    lines.push(
-      `${indent}${paint('│', ansi.dark)} ${paint(event.time, ansi.gray)}  ${paint(style.symbol, style.color, true)}  ${paint(event.label.padEnd(11), labelColor(event.label), true)} ${paint(fit(event.message, detailWidth), event.tone === 'muted' ? ansi.gray : ansi.white)} ${paint('│', ansi.dark)}`,
-    );
-  }
-  lines.push(`${indent}${paint(`╰${'─'.repeat(inner)}╯`, ansi.dark)}`);
-  const modeLabel = selectionMode
-    ? 'SELECT · drag + Cmd+C · S resume'
-    : tuiMouseCaptureEnabled()
-      ? 'SCROLL · wheel/trackpad · S select'
-      : 'NATIVE MOUSE · ↑↓ scroll';
-  const controls = width >= 112
-    ? `${modeLabel}  ·  PgUp/PgDn  ·  Home/End  ·  Ctrl+C stop  ·  up ${uptime()}`
-    : width >= 78
-      ? `↑↓ / wheel scroll  ·  PgUp/PgDn  ·  Ctrl+C stop  ·  up ${uptime()}`
-      : '↑↓ scroll  ·  PgUp/PgDn  ·  Ctrl+C stop';
-  lines.push(`${indent}${paint(fit(controls, width), ansi.gray)}`);
-
-  process.stdout.write(`${ansi.hideCursor}${ansi.clear}${lines.join('\n')}`);
+  if (!events.length) lines.push(muted('Waiting for activity…'));
+  while (lines.length < height - 2) lines.push('');
+  lines.push(rule, muted(width < 60 ? '↑↓ scroll   s select   ^C stop' : '↑↓ scroll    s select    G live    PgUp/PgDn page    ^C stop'));
+  process.stdout.write(ansi.hideCursor + '\x1b[H' + lines.map(line => '  ' + line + '\x1b[K').join('\n'));
 }
 
 function scheduleRender(): void {
-  if (!dashboardActive || renderQueued || loadingActive || selectionMode) return;
+  if (!dashboardActive || charmTuiActive || renderQueued || selectionMode) return;
   renderQueued = true;
   setImmediate(() => {
     renderQueued = false;
@@ -655,7 +411,7 @@ function updateServiceState(label: string, detail: string, tone: Tone): void {
 function streamEvent(event: ActivityEvent, method: ConsoleMethod, rest: unknown[] = []): void {
   const style = toneStyle[event.tone];
   nativeConsole[method](
-    `${paint(event.time, ansi.gray)}  ${paint(style.symbol, style.color, true)}  ${paint(event.label.padEnd(11), labelColor(event.label), true)} ${event.message}`,
+    `${paint(event.time, ansi.gray)}  ${paint(style.symbol, style.color, true)}  ${paint(event.label.padEnd(11), ansi.cyan, true)} ${event.message}`,
     ...rest,
   );
 }
@@ -698,7 +454,11 @@ function dashboardLogMessage(message: string, rest: unknown[]): string {
 }
 
 function addEvent(label: string, message: string, tone: Tone, method: ConsoleMethod = 'log', rest: unknown[] = []): void {
-  const event: ActivityEvent = { time: clock(), label: label.slice(0, 11), message, tone };
+  const clean = (value: string) => stripVTControlCharacters(value).replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ')
+    .replace(/\b\d{6,}:[A-Za-z0-9_-]{30,}/g, '[redacted]');
+  const event: ActivityEvent = {
+    time: clock(), label: fitLine(clean(label), 11), message: clean(message).slice(0, 1000), tone,
+  };
   if (scrollOffset > 0) scrollOffset++;
   state.events.push(event);
   if (state.events.length > 200) state.events.splice(0, state.events.length - 200);
@@ -741,10 +501,10 @@ export const terminal = {
     }
     if (dashboardActive) {
       setupInteractiveInput();
-      await playLoadingAnimation();
+      dashboardTimer = setInterval(scheduleRender, 1000);
       renderDashboard();
     }
-    else nativeConsole.log(`${paint('◆', ansi.magenta)} ${paint('ZALO', ansi.magenta, true)} ${paint('⇄', ansi.gray)} ${paint('TELEGRAM', ansi.cyan, true)} ${paint(`v${version}`, ansi.gray)}`);
+    else nativeConsole.log(`zalo-tg  v${version}`);
   },
 
   installConsoleTheme(): void {
@@ -775,6 +535,7 @@ export const terminal = {
     state.phase = 'SHUTDOWN';
     addEvent('LIFECYCLE', reason, 'warn');
     if (charmTuiActive) {
+      dashboardActive = false;
       sendCharmTui({ type: 'shutdown', reason, state: tuiState() });
       await wait(1100);
       stopCharmTui();
@@ -782,7 +543,9 @@ export const terminal = {
       dumpCharmTuiExit(reason);
       return;
     }
-    await playShutdownAnimation(reason);
+    if (dashboardTimer) clearInterval(dashboardTimer);
+    cleanupInteractiveInput();
+    dashboardActive = false;
   },
 };
 

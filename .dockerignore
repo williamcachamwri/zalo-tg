@@ -5,3 +5,8 @@ bin
 .git
 .env
 *.log
+.env.backup.*
+.env.tmp.*
+credentials.json
+app-session.json
+*.json.bak
